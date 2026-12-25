@@ -85,4 +85,9 @@ tools/                      # 词典分析 / 构建脚本
 ## 说明
 
 - 本项目针对联想小新平板 Pro GT（Android 16）开发与真机验证，其他设备未做适配。
-- 项目暂未添加开源许可证（LICENSE）。
+
+## 许可证
+
+本项目基于 [Apache License 2.0](LICENSE) 开源。
+
+Copyright 2026 Jensen-Shane

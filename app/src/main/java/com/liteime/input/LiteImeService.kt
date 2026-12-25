@@ -1,0 +1,2209 @@
+package com.liteime.input
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.RectF
+import android.graphics.drawable.GradientDrawable
+import android.inputmethodservice.InputMethodService
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.Log
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.inputmethod.CursorAnchorInfo
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.widget.LinearLayout
+import android.widget.Toast
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * 「轻输入」IME 服务。
+ *
+ * Phase 1：外接硬件键盘中文拼音输入。Phase 2.2 起空闲悬浮小标签与输入中候选条彻底分离：
+ *  - 空闲：可拖动的悬浮小标签（FloatingCandidateBar）
+ *  - 输入中（外接键盘）：候选条独立悬浮窗（CaretCandidateWindow）跟随输入框/组字起点
+ *  - 软键盘显示时：候选条嵌入输入视图顶部
+ * 候选计算在后台 HandlerThread 上做（带缓存与代次校验），主线程只负责把最新结果渲染出来。
+ *
+ * Phase 2：大屏软键盘（合并 / 分体，设置里切换，默认合并）。
+ */
+class LiteImeService : InputMethodService() {
+
+    companion object {
+        private const val TAG = "LiteIme"
+        private const val PREFS = "liteime"
+        private const val KEY_CHINESE = "chinese_mode"
+        private const val KEY_SOFT_LAYOUT = "soft_layout"
+        private const val KEY_CLIPBOARD_ENABLED = "clipboard_enabled"
+        private const val KEY_CHINESE_PUNCT = "chinese_punct"
+        private const val LAYOUT_MERGED = "merged"
+        private const val LAYOUT_SPLIT = "split"
+        private const val LAYER_LETTERS = 0
+        private const val LAYER_SYMBOLS = 1
+        private const val PAGE_SIZE = 7
+        private const val MAX_RAW = 64
+        private const val STRIP_HEIGHT_DP = 54
+        private const val ANCHOR_WAIT_TIMEOUT_MS = 90L
+        private const val ANCHOR_RETRY_MS = 24L
+        private const val ANCHOR_POLL_MS = 120L
+
+        private val MODIFIER_KEYCODES = setOf(
+            KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT,
+            KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT,
+            KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT,
+            KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT,
+            KeyEvent.KEYCODE_CAPS_LOCK
+        )
+
+        /** 当前存活的 IME 实例（仅同进程的 MainActivity 测试呼出软键盘用）。 */
+        @Volatile
+        var active: LiteImeService? = null
+    }
+
+    private var prefs: SharedPreferences? = null
+    @Volatile
+    private var dict: PinyinDict? = null
+    private var userDict: UserDict? = null
+    @Volatile
+    private var engine: PinyinEngine? = null
+
+    // ---- Phase 6：本地上下文搭配学习（轻量 bigram） ----
+    private var contextModel: ContextModel? = null
+    /** 上一个已上屏候选的尾 1~2 字（仅纯中文、且开启上下文联想时）。 */
+    private var lastContextKey: String? = null
+
+    // ---- Phase 3：扩展词库 / 剪贴板 ----
+    private var extDict: ExtDict? = null
+    private var extStore: ExtPackStore? = null
+    private var clipStore: ClipboardStore? = null
+    private var clipManager: ClipboardManager? = null
+    private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+    @Volatile
+    private var clipboardListenerRegistered = false
+
+    private var chineseMode = true
+    private var inputActive = false
+    private var forceShowSoft = false
+    /** 正在走「先隐藏清状态、再延后显示」的显式呼出流程。 */
+    private var pendingSoftShow = false
+
+    // ---- 组字状态 ----
+    private val raw = StringBuilder()
+    private var composing = false
+    private var candidates: List<PinyinEngine.Candidate> = emptyList()
+    /** candidates 对应的输入串，用于判断结果是否落后于当前 raw（防止快打时误上屏旧候选）。 */
+    private var candidatesRaw = ""
+    private var page = 0
+
+    // ---- 候选异步计算 ----
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var workerThread: HandlerThread? = null
+    private var candidateHandler: Handler? = null
+    private var candidateGen = 0
+    @Volatile
+    private var pendingRaw = ""
+    @Volatile
+    private var pendingGen = 0
+    @Volatile
+    private var pendingContext: String? = null
+
+    // 自造词会话
+    private var sessionInput: String? = null
+    private val sessionParts = StringBuilder()
+    private var sessionSteps = 0
+
+    // Shift 单独按下判定 / 引号开合
+    private var shiftDownAlone = false
+    private var openDoubleQuote = true
+    private var openSingleQuote = true
+
+    // ---- 候选条 ----
+    private var stripView: CandidateStripView? = null
+    /** 空闲小标签悬浮窗（可拖动）。 */
+    private var floatingBar: FloatingCandidateBar? = null
+    /** 输入中候选条悬浮窗（跟随输入区域，不可拖动）。 */
+    private var caretWindow: CaretCandidateWindow? = null
+    private var usingOverlay = false
+    private var overlayFailed = false
+    private var barWindowShown = false
+    private var panelWindow: FloatingPanelWindow? = null
+    private var panelExpanded = false
+    private var panelPage = ExpandedPanelView.Page.MAIN
+    private var panelClipItems: List<String> = emptyList()
+    private var phraseStore: PhraseStore? = null
+    private var panelPhrases: List<String> = emptyList()
+    /** 从面板插入符号/表情/剪贴板时，避免组字结束那一刻自动把面板收起（常用页仍自动收）。 */
+    private var suppressPanelAutoCollapse = false
+    /** 上一次渲染时是否有组字/候选：用于在组字结束（上屏/取消）瞬间自动收起面板，
+     *  同时允许空闲状态（小标签）也能手动展开面板。 */
+    private var panelHadContent = false
+    private val inst: Int get() = System.identityHashCode(this)
+
+    // ---- 光标锚点与候选窗位置（屏幕坐标） ----
+    private class TextAnchor(
+        val caretX: Float,
+        /** 组字起点的 x（打字过程中保持不动，候选框不会逐键右移）。 */
+        val anchorX: Float,
+        val lineTop: Float,
+        val lineBottom: Float,
+        val editor: RectF?
+    )
+
+    private var textAnchor: TextAnchor? = null
+    /** 光标移动 / 上屏 / 切换输入框后旧锚点失效，等新的 CursorAnchorInfo 到达再定位。 */
+    private var textAnchorDirty = true
+    private var caretHasPos = false
+    private var caretUsedAnchor = false
+    /** 上次真正用于给候选窗定位的锚点：滚动时逐帧锚点变化很小，必须和它累计比较才能触发跟随。 */
+    private var caretAnchor: TextAnchor? = null
+    private var caretX = 0
+    private var caretY = 0
+    private var caretW = 0
+    private var caretH = 0
+    private var cursorMonitorRequested = false
+    /** 无锚点时最多等这么久（约 5 帧），之后才兜底显示，避免候选窗先闪到底部再跳。 */
+    private var anchorWaitSince = 0L
+    /** 本次输入会话内是否收到过任何有效锚点；没收到过说明宿主可能不支持，后续直接兜底。 */
+    private var receivedAnchorThisInput = false
+    private var anchorFallbackMode = false
+    private val anchorRetryRunnable = Runnable {
+        val cw = caretWindow ?: return@Runnable
+        if (raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown) {
+            layoutCaretWindow(cw, force = true)
+        }
+    }
+    /**
+     * 组字期间低频向宿主请求一次立即锚点：有的输入框在页面/父容器滚动时不会主动上报
+     * CursorAnchorInfo，候选窗会停在旧位置。只在候选窗可见且正在组字时运行，开销极小。
+     */
+    private val anchorPollRunnable = object : Runnable {
+        override fun run() {
+            if (!inputActive || raw.isEmpty() || !usingOverlay || softShown || isInputViewShown) return
+            val cw = caretWindow
+            if (cw == null || !cw.isShown()) return
+            try {
+                currentInputConnection?.requestCursorUpdates(
+                    InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
+                )
+            } catch (_: Throwable) {
+            }
+            uiHandler.postDelayed(this, ANCHOR_POLL_MS)
+        }
+    }
+
+    private val candidateTask = Runnable {
+        val r = pendingRaw
+        val gen = pendingGen
+        val ctx = pendingContext
+        val eng = engine ?: return@Runnable
+        val t0 = SystemClock.uptimeMillis()
+        val list = try {
+            eng.candidates(r, PinyinEngine.CANDIDATE_LIMIT, ctx)
+        } catch (t: Throwable) {
+            Log.w(TAG, "candidates failed", t)
+            emptyList()
+        }
+        val dt = SystemClock.uptimeMillis() - t0
+        Log.d(TAG, "cand '$r' ${dt}ms ctx=${ctx ?: "-"} n=${list.size} top=${list.take(3).joinToString("/") { it.text }}")
+        uiHandler.post {
+            if (gen != candidateGen) return@post
+            if (r != raw.toString()) return@post
+            candidates = list
+            candidatesRaw = r
+            val maxPage = if (list.isEmpty()) 0 else (list.size - 1) / PAGE_SIZE
+            if (page > maxPage) page = maxPage
+            renderBar()
+        }
+    }
+
+    private val stripListener = object : CandidateStripView.Listener {
+        override fun onSelect(indexInPage: Int) {
+            ensureFreshSync()
+            selectCandidate(page * PAGE_SIZE + indexInPage)
+        }
+
+        override fun onPrevPage() {
+            changePage(-1)
+        }
+
+        override fun onNextPage() {
+            changePage(1)
+        }
+
+        override fun onToggleMode() {
+            toggleMode()
+        }
+
+        override fun onHeart() {
+            favoriteFirstCandidate()
+        }
+
+        override fun onToggleExpand() {
+            setPanelExpanded(!panelExpanded)
+        }
+    }
+
+    private val panelListener = object : ExpandedPanelView.Listener {
+        override fun onToggleMode() {
+            toggleMode()
+        }
+
+        override fun onToggleSoftKeyboard() {
+            val showing = softShown || isInputViewShown
+            collapsePanel()
+            if (showing) hideSoftKeyboard() else toggleSoftKeyboard()
+        }
+
+        override fun onSetLayout(merged: Boolean) {
+            prefs?.edit()?.putString(KEY_SOFT_LAYOUT, if (merged) LAYOUT_MERGED else LAYOUT_SPLIT)?.apply()
+            refreshSoftKeyboard()
+            renderBar()
+        }
+
+        override fun onOpenSettings() {
+            collapsePanel()
+            try {
+                val i = Intent(this@LiteImeService, MainActivity::class.java)
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                startActivity(i)
+            } catch (t: Throwable) {
+                Log.w(TAG, "open settings failed", t)
+            }
+        }
+
+        override fun onSelectPage(page: ExpandedPanelView.Page) {
+            panelPage = page
+            if (page == ExpandedPanelView.Page.CLIP) {
+                // 打开剪贴板页时顺手同步一次系统剪贴板，避免后台监听被系统限流时漏掉最新一条
+                syncClipboardFromSystem()
+            }
+            if (page == ExpandedPanelView.Page.PHRASE) {
+                panelPhrases = phraseStore?.load() ?: emptyList()
+            }
+            if (panelExpanded) {
+                updatePanelState()
+                repositionPanel()
+            }
+        }
+
+        override fun onPickPhrase(index: Int) {
+            val text = panelPhrases.getOrNull(index) ?: return
+            insertPanelText(text, collapseAfter = true)
+        }
+
+        override fun onPickClipboard(index: Int) {
+            val text = panelClipItems.getOrNull(index) ?: return
+            insertPanelText(text, collapseAfter = true)
+        }
+
+        override fun onClearClipboard() {
+            clipStore?.clear()
+            panelClipItems = emptyList()
+            if (panelExpanded) {
+                updatePanelState()
+                repositionPanel()
+            }
+        }
+
+        override fun onInsertText(text: String) {
+            insertPanelText(text, collapseAfter = false)
+        }
+    }
+
+    // ---- Phase 2 软键盘状态 ----
+    private var softShown = false
+    private var inputViewRoot: LinearLayout? = null
+    private var keyboardStrip: CandidateStripView? = null
+    private var keyboardView: SoftKeyboardView? = null
+    private var keyboardLayer = LAYER_LETTERS
+    private var shiftOn = false
+    private var capsLock = false
+    private var lastShiftTapAt = 0L
+
+    private val keyListener = object : SoftKeyboardView.Listener {
+        override fun onLetter(c: Char) {
+            collapsePanel()
+            softLetter(c)
+        }
+        override fun onShiftTap() = softShiftTap()
+        override fun onShiftLong() = softShiftLong()
+        override fun onBackspace() {
+            collapsePanel()
+            softBackspace()
+        }
+        override fun onEnter() {
+            collapsePanel()
+            softEnter()
+        }
+        override fun onSpace() {
+            collapsePanel()
+            softSpace()
+        }
+        override fun onMode() {
+            collapsePanel()
+            toggleMode()
+        }
+        override fun onOpenSymbols() {
+            collapsePanel()
+            keyboardLayer = LAYER_SYMBOLS
+            shiftOn = false
+            refreshSoftKeyboard()
+        }
+        override fun onBackToLetters() {
+            collapsePanel()
+            keyboardLayer = LAYER_LETTERS
+            refreshSoftKeyboard()
+        }
+        override fun onHide() {
+            collapsePanel()
+            hideSoftKeyboard()
+        }
+        override fun onPunct(kind: Int) {
+            collapsePanel()
+            softPunct(kind)
+        }
+        override fun onSymbol(text: String) {
+            collapsePanel()
+            softSymbol(text)
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+    // ---------------- 生命周期 ----------------
+
+    override fun onCreate() {
+        super.onCreate()
+        Log.i(TAG, "onCreate inst=$inst")
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        chineseMode = prefs?.getBoolean(KEY_CHINESE, true) ?: true
+        active = this
+        val wt = HandlerThread("LiteImeCand").also { it.start() }
+        workerThread = wt
+        candidateHandler = Handler(wt.looper)
+        userDict = UserDict(File(filesDir, "user_dict.tsv")).also { it.load() }
+        extDict = ExtDict()
+        extStore = ExtPackStore(File(filesDir, "ext_packs"), prefs!!)
+        clipStore = ClipboardStore(File(filesDir, "clip_history.txt")).also { it.load() }
+        phraseStore = PhraseStore(File(filesDir, "phrases.tsv")).also { it.load() }
+        contextModel = ContextModel(File(filesDir, "context.tsv")).also { it.load() }
+        registerClipboardListener()
+        Thread {
+            try {
+                val t0 = SystemClock.uptimeMillis()
+                val bytes = assets.open("pinyin_dict.bin").use { it.readBytes() }
+                val d = PinyinDict(bytes)
+                val ud = userDict!!
+                val ed = extDict!!
+                val extEntries = try {
+                    extStore?.loadEnabledEntries() ?: emptyList()
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                ed.load(extEntries)
+                val e = PinyinEngine(d, ud, ed, contextModel)
+                e.setFuzzy(loadFuzzyConfig())
+                // 预热：类加载、JIT、常用串缓存，避免第一下按键才冷启动
+                try {
+                    e.candidates("n")
+                    e.candidates("ni")
+                    e.candidates("nihao")
+                    e.candidates("zhongguo")
+                } catch (_: Throwable) {
+                }
+                dict = d
+                engine = e
+                Log.i(TAG, "dict loaded: entries=${d.entryCount} keys=${d.keyCount} bytes=${d.sizeBytes} extKeys=${ed.keyCount()} in ${SystemClock.uptimeMillis() - t0}ms")
+                uiHandler.post {
+                    if (raw.isNotEmpty()) recompute(resetPage = true) else renderBar()
+                    if (panelExpanded) {
+                        updatePanelState()
+                        repositionPanel()
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "dict load failed", t)
+            }
+        }.start()
+    }
+
+    override fun onDestroy() {
+        Log.i(TAG, "onDestroy inst=$inst")
+        if (active === this) active = null
+        hidingOverlays = true
+        floatingBar?.hide()
+        caretWindow?.hide()
+        panelWindow?.hide()
+        unregisterClipboardListener()
+        workerThread?.quitSafely()
+        workerThread = null
+        candidateHandler = null
+        super.onDestroy()
+    }
+
+    private var hidingOverlays = false
+
+    // ---------------- 窗口与视图 ----------------
+
+    override fun onCreateCandidatesView(): View {
+        // 旋转屏幕等配置变化后框架会重新调用本方法；旧视图可能还挂在旧容器上，
+        // 所以每次返回一个全新的候选条实例，避免 "child already has a parent" 崩溃
+        val v = CandidateStripView(this, stripListener, draggable = false)
+        stripView = v
+        applyAppearance()
+        Log.i(TAG, "onCreateCandidatesView")
+        renderBar()
+        return v
+    }
+
+    override fun onCreateInputView(): View {
+        Log.i(TAG, "onCreateInputView inst=$inst")
+        val d = resources.displayMetrics.density
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = keyboardRootBackground()
+            clipChildren = false
+        }
+        val strip = CandidateStripView(this, stripListener, draggable = false)
+        root.addView(
+            strip,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (STRIP_HEIGHT_DP * d + 0.5f).toInt()
+            )
+        )
+        val kb = SoftKeyboardView(this, keyListener)
+        root.addView(
+            kb,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(SoftKeyboardView.contentHeightDp(4))
+            )
+        )
+        inputViewRoot = root
+        keyboardStrip = strip
+        keyboardView = kb
+        applyAppearance()
+        refreshSoftKeyboard()
+        return root
+    }
+
+    private fun resolveSplitLayout(): Boolean {
+        // 每次现读偏好，MainActivity 里改完布局立即生效，不用重启输入法服务
+        // 默认合并（整块键盘，按键连在一起）；只有明确选了「分体」才左右分开
+        return (prefs?.getString(KEY_SOFT_LAYOUT, LAYOUT_MERGED) ?: LAYOUT_MERGED) == LAYOUT_SPLIT
+    }
+
+    /** MainActivity 切换布局设置后调用：键盘正显示时立即重排。 */
+    fun onSoftLayoutChanged() {
+        refreshSoftKeyboard()
+        renderBar()
+    }
+
+    // ---------------- Phase 3：扩展词库 / 模糊音 / 剪贴板 / 配色 ----------------
+
+    private fun loadFuzzyConfig(): FuzzyConfig {
+        val p = prefs ?: return FuzzyConfig()
+        return FuzzyConfig(
+            pingqiao = p.getBoolean(FuzzyConfig.KEY_PINGQIAO, false),
+            nasal = p.getBoolean(FuzzyConfig.KEY_NASAL, false)
+        )
+    }
+
+    private fun isClipboardEnabled(): Boolean =
+        prefs?.getBoolean(KEY_CLIPBOARD_ENABLED, true) ?: true
+
+    private fun isChinesePunctuationEnabled(): Boolean =
+        prefs?.getBoolean(KEY_CHINESE_PUNCT, true) ?: true
+
+    private fun isSmartContextEnabled(): Boolean =
+        prefs?.getBoolean(ContextModel.KEY_SMART_CONTEXT, true) ?: true
+
+    /** 设置页切换模糊音 / 上下文联想开关后调用：立刻生效并重算当前组字。 */
+    fun onInputOptionsChanged() {
+        val cfg = loadFuzzyConfig()
+        engine?.setFuzzy(cfg)
+        if (!isSmartContextEnabled()) lastContextKey = null
+        Log.i(TAG, "input options -> fuzzy=${cfg.signature} smartCtx=${isSmartContextEnabled()}")
+        if (raw.isNotEmpty()) recompute(resetPage = true) else renderBar()
+    }
+
+    /** 设置页调整悬浮窗位置 / 不透明度后调用。 */
+    fun onOverlaySettingsChanged() {
+        floatingBar?.applyOverlaySettings()
+        caretWindow?.applyOverlayOpacity()
+    }
+
+    /** 设置页查看 / 删除 / 清空用户词库后调用：重新从磁盘加载，缓存自动失效。 */
+    fun onUserDictChanged() {
+        userDict?.load()
+        contextModel?.load()
+        if (raw.isNotEmpty()) recompute(resetPage = true) else renderBar()
+    }
+
+    /** 设置页恢复备份后调用：从磁盘重新读取所有数据并刷新界面。 */
+    fun onBackupRestored() {
+        chineseMode = prefs?.getBoolean(KEY_CHINESE, true) ?: true
+        engine?.setFuzzy(loadFuzzyConfig())
+        clipStore?.load()
+        panelClipItems = if (isClipboardEnabled()) (clipStore?.all() ?: emptyList()) else emptyList()
+        panelPhrases = phraseStore?.load() ?: emptyList()
+        userDict?.load()
+        contextModel?.load()
+        lastContextKey = null
+        refreshSoftKeyboard()
+        applyAppearance()
+        floatingBar?.applyOverlaySettings()
+        caretWindow?.applyOverlayOpacity()
+        onExtChanged()
+        renderBar()
+        if (panelExpanded) {
+            updatePanelState()
+            repositionPanel()
+        }
+    }
+
+    /** 设置页导入 / 启停 / 删除扩展词包后调用：后台重新加载已启用词包，候选缓存自动失效。 */
+    fun onExtChanged() {
+        val store = extStore ?: return
+        val ed = extDict ?: return
+        Thread {
+            try {
+                val entries = store.loadEnabledEntries()
+                ed.load(entries)
+                Log.i(TAG, "ext packs reloaded: entries=${entries.size} keys=${ed.keyCount()} ver=${ed.version}")
+                uiHandler.post {
+                    if (raw.isNotEmpty()) recompute(resetPage = true) else renderBar()
+                    if (panelExpanded) {
+                        updatePanelState()
+                        repositionPanel()
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "reload ext packs failed", t)
+            }
+        }.start()
+    }
+
+    /** 设置页修改常用语后调用。 */
+    fun onPhrasesChanged() {
+        // 设置页写的是同一个文件，服务里重新从磁盘加载，避免两边内存副本不同步
+        panelPhrases = phraseStore?.load() ?: emptyList()
+        if (panelExpanded) {
+            updatePanelState()
+            repositionPanel()
+        }
+    }
+
+    /** 设置页切换主题/强调色后调用：候选条、软键盘、扩展面板同步换色。 */
+    fun onAppearanceChanged() {
+        applyAppearance()
+        renderBar()
+        if (panelExpanded) {
+            updatePanelState()
+            repositionPanel()
+        }
+    }
+
+    /** 设置页开关剪贴板历史 / 清空历史后调用。 */
+    fun onClipboardSettingChanged() {
+        panelClipItems = if (isClipboardEnabled()) (clipStore?.all() ?: emptyList()) else emptyList()
+        if (panelExpanded) {
+            updatePanelState()
+            repositionPanel()
+        }
+    }
+
+    /** 设置页「清空剪贴板历史」：同时清空服务内存里的历史列表。 */
+    fun clearClipboardHistory() {
+        clipStore?.clear()
+        panelClipItems = emptyList()
+        if (panelExpanded) {
+            updatePanelState()
+            repositionPanel()
+        }
+    }
+
+    private fun keyboardRootBackground(): GradientDrawable {
+        val d = resources.displayMetrics.density
+        val radius = 22f * d
+        val dark = LiteTheme.isDark(this)
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = floatArrayOf(radius, radius, radius, radius, 0f, 0f, 0f, 0f)
+            setColor(Color.parseColor(if (dark) "#15191F" else "#EDF0F5"))
+        }
+    }
+
+    private fun applyAppearance() {
+        val dark = LiteTheme.isDark(this)
+        val base = LiteTheme.current(this)
+        val accent = base.themed(dark)
+        stripView?.applyTheme(accent.primary, dark)
+        keyboardStrip?.applyTheme(accent.primary, dark)
+        floatingBar?.view?.applyTheme(accent.primary, dark)
+        caretWindow?.view?.applyTheme(accent.primary, dark)
+        keyboardView?.applyTheme(base, dark)
+        inputViewRoot?.background = keyboardRootBackground()
+    }
+
+    private fun registerClipboardListener() {
+        try {
+            val cm = getSystemService(ClipboardManager::class.java)
+            if (cm == null || clipboardListenerRegistered) return
+            val l = ClipboardManager.OnPrimaryClipChangedListener {
+                uiHandler.post {
+                    val text = readSystemClipboardText()
+                    if (recordClipboardText(text) && panelExpanded) {
+                        updatePanelState()
+                        repositionPanel()
+                    }
+                }
+            }
+            cm.addPrimaryClipChangedListener(l)
+            clipManager = cm
+            clipListener = l
+            clipboardListenerRegistered = true
+        } catch (t: Throwable) {
+            Log.w(TAG, "clipboard listener register failed", t)
+        }
+    }
+
+    private fun unregisterClipboardListener() {
+        if (!clipboardListenerRegistered) return
+        try {
+            clipListener?.let { clipManager?.removePrimaryClipChangedListener(it) }
+        } catch (_: Throwable) {
+        }
+        clipboardListenerRegistered = false
+        clipListener = null
+    }
+
+    /** 读取系统剪贴板中的纯文本（仅当前输入法可用；无文本或异常返回 null）。 */
+    private fun readSystemClipboardText(): String? {
+        return try {
+            val cm = clipManager ?: getSystemService(ClipboardManager::class.java)?.also { clipManager = it }
+            val clip = cm?.primaryClip ?: return null
+            if (clip.itemCount <= 0) return null
+            val item = clip.getItemAt(0) ?: return null
+            val text = item.coerceToText(this)?.toString()
+            if (text.isNullOrEmpty()) null else text
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /** 记录到本地剪贴板历史；关闭历史开关时不记录。返回历史是否有变化。 */
+    private fun recordClipboardText(text: String?): Boolean {
+        if (text.isNullOrEmpty() || !isClipboardEnabled()) return false
+        val changed = clipStore?.record(text) ?: false
+        if (changed) {
+            panelClipItems = clipStore?.all() ?: emptyList()
+            Log.i(TAG, "clip recorded len=${text.length} total=${panelClipItems.size}")
+        }
+        return changed
+    }
+
+    private fun syncClipboardFromSystem() {
+        val text = readSystemClipboardText()
+        recordClipboardText(text)
+        panelClipItems = if (isClipboardEnabled()) (clipStore?.all() ?: emptyList()) else emptyList()
+    }
+
+    /** 从扩展面板插入文本：先结束正在进行的组字（上屏首选），再插入；按需收起面板。 */
+    private fun insertPanelText(text: String, collapseAfter: Boolean) {
+        if (!inputActive) return
+        suppressPanelAutoCollapse = true
+        try {
+            commitFirstAndFlush()
+            currentInputConnection?.commitText(text, 1)
+            lastContextKey = null
+        } finally {
+            suppressPanelAutoCollapse = false
+        }
+        Log.i(TAG, "panel insert len=${text.length} collapse=$collapseAfter")
+        if (collapseAfter) {
+            setPanelExpanded(false)
+        } else {
+            renderBar()
+            if (panelExpanded) {
+                updatePanelState()
+                repositionPanel()
+            }
+        }
+    }
+
+    /** 把服务里的键盘状态同步给 SoftKeyboardView；符号层多一行，同步调整输入视图高度。 */
+    private fun refreshSoftKeyboard() {
+        val kb = keyboardView ?: return
+        kb.setState(
+            SoftKeyboardView.State(
+                chineseMode = chineseMode,
+                shift = shiftOn || capsLock,
+                capsLock = capsLock,
+                symbols = keyboardLayer == LAYER_SYMBOLS,
+                split = resolveSplitLayout()
+            )
+        )
+        val rows = if (keyboardLayer == LAYER_SYMBOLS) 5 else 4
+        val targetH = dp(SoftKeyboardView.contentHeightDp(rows))
+        val lp = kb.layoutParams
+        if (lp != null && lp.height != targetH) {
+            lp.height = targetH
+            kb.layoutParams = lp
+            inputViewRoot?.requestLayout()
+        }
+    }
+
+    override fun onEvaluateInputViewShown(): Boolean {
+        return forceShowSoft || super.onEvaluateInputViewShown()
+    }
+
+    override fun onEvaluateFullscreenMode(): Boolean = false
+
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        // 只显示候选条、不显示软键盘时：向应用声明「没有可见/占用区域」，
+        // 只保留窗口自身可点（TOUCHABLE_INSETS_FRAME），避免应用被顶起或布局抖动。
+        val softShown = isShowInputRequested && onEvaluateInputViewShown()
+        if (!softShown) {
+            val decor = window?.window?.decorView
+            val h = max(1, decor?.height ?: 0)
+            outInsets.contentTopInsets = h
+            outInsets.visibleTopInsets = h
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_FRAME
+        }
+    }
+
+    private fun isHardwareKeyboardActive(): Boolean {
+        val cfg = resources.configuration
+        return cfg.keyboard != Configuration.KEYBOARD_NOKEYS &&
+            cfg.hardKeyboardHidden != Configuration.HARDKEYBOARDHIDDEN_YES
+    }
+
+    private var updatingBar = false
+
+    private fun updateBarVisibility() {
+        // 防止在 onFinishInputView 等框架回调里同步调用 setCandidatesViewShown 被重入
+        if (updatingBar) return
+        updatingBar = true
+        try {
+            updateBarVisibilityInner()
+        } finally {
+            updatingBar = false
+        }
+    }
+
+    private fun hideAllOverlays() {
+        hidingOverlays = true
+        try {
+            floatingBar?.hide()
+            caretWindow?.hide()
+        } finally {
+            hidingOverlays = false
+        }
+        caretHasPos = false
+        caretUsedAnchor = false
+        cancelAnchorWait()
+        stopAnchorPoll()
+        textAnchorDirty = true
+    }
+
+    private fun updateBarVisibilityInner() {
+        // 软键盘正在显示：候选条嵌在键盘顶部，隐藏悬浮标签/候选窗和框架 candidates view
+        if (softShown || isInputViewShown) {
+            collapsePanel()
+            usingOverlay = false
+            barWindowShown = false
+            hideAllOverlays()
+            try {
+                setCandidatesViewShown(false)
+            } catch (_: Throwable) {
+            }
+            refreshSoftKeyboard()
+            renderBar()
+            return
+        }
+        val want = inputActive && isHardwareKeyboardActive()
+        Log.i(TAG, "updateBarVisibility inst=$inst want=$want soft=$softShown overlayPerm=${Settings.canDrawOverlays(this)} usingOverlay=$usingOverlay barWindowShown=$barWindowShown")
+        if (want && !overlayFailed && Settings.canDrawOverlays(this)) {
+            if (floatingBar == null) floatingBar = FloatingCandidateBar(this, stripListener)
+            if (caretWindow == null) caretWindow = CaretCandidateWindow(this, stripListener)
+            usingOverlay = true
+            barWindowShown = true
+            try {
+                setCandidatesViewShown(false)
+            } catch (_: Throwable) {
+            }
+            renderBar()
+            return
+        }
+        usingOverlay = false
+        collapsePanel()
+        hideAllOverlays()
+        if (want) {
+            if (stripView == null || stripView?.parent == null) {
+                val nv = CandidateStripView(this, stripListener, draggable = false)
+                stripView = nv
+                setCandidatesView(nv)
+            }
+            setCandidatesViewShown(true)
+            barWindowShown = true
+        } else {
+            try {
+                setCandidatesViewShown(false)
+            } catch (_: Throwable) {
+            }
+            barWindowShown = false
+        }
+        renderBar()
+    }
+
+    override fun onWindowHidden() {
+        super.onWindowHidden()
+        Log.i(TAG, "onWindowHidden inst=$inst usingOverlay=$usingOverlay")
+        if (!usingOverlay) barWindowShown = false
+    }
+
+    private fun buildStripState(): CandidateStripView.State {
+        val slice = if (candidates.isEmpty()) {
+            emptyList()
+        } else {
+            val from = page * PAGE_SIZE
+            val to = minOf(candidates.size, from + PAGE_SIZE)
+            if (from >= to) emptyList() else candidates.subList(from, to).map { it.text }
+        }
+        val pageCount = if (candidates.isEmpty()) 1 else (candidates.size + PAGE_SIZE - 1) / PAGE_SIZE
+        return CandidateStripView.State(
+            chineseMode = chineseMode,
+            composing = raw.toString(),
+            candidates = slice,
+            page = page,
+            pageCount = pageCount,
+            total = candidates.size,
+            expanded = panelExpanded,
+            capsLock = capsLock
+        )
+    }
+
+    /**
+     * 把所有可见宿主刷新一次：
+     *  - 软键盘显示：只更新键盘顶部候选条（隐藏两个悬浮窗）
+     *  - 外接键盘输入中：隐藏空闲小标签，更新并定位输入框附近的候选窗
+     *  - 外接键盘空闲：隐藏候选窗，显示（或保留）可拖动小标签
+     *  - 无悬浮窗权限：回退框架 candidates view
+     */
+    private fun renderBar() {
+        val activeNow = raw.isNotEmpty() || candidates.isNotEmpty()
+        val wasActive = panelHadContent
+        // 组字结束后（上屏 / 取消 / 清空）自动收起扩展面板；空闲时手动展开的面板保持打开
+        if (panelExpanded && panelHadContent && !activeNow && !suppressPanelAutoCollapse) collapsePanel()
+        panelHadContent = activeNow
+        // 这一段组字刚结束（上屏/取消/退格清空）：旧锚点可能还停在上一处光标，标脏并重新向宿主请求
+        if (wasActive && !activeNow) invalidateAnchor(true)
+        val st = buildStripState()
+        val soft = softShown || isInputViewShown
+        if (soft) {
+            keyboardStrip?.setState(st)
+        } else if (usingOverlay) {
+            if (activeNow) {
+                if (floatingBar?.isShown() == true) floatingBar?.hide()
+                val cw = caretWindow
+                if (cw != null) {
+                    cw.view.setState(st)
+                    if (inputActive) {
+                        layoutCaretWindow(cw, force = false)
+                    } else {
+                        cw.hide()
+                    }
+                }
+            } else {
+                stopAnchorPoll()
+                caretWindow?.hide()
+                caretHasPos = false
+                caretUsedAnchor = false
+                val fb = floatingBar
+                if (fb != null) {
+                    if (!fb.isShown() && inputActive) fb.show()
+                    fb.view.setState(st)
+                    fb.onStateChanged()
+                }
+            }
+        } else {
+            stripView?.setState(st)
+        }
+        if (panelExpanded) {
+            if (panelWindow?.isShown() == true) {
+                updatePanelState()
+                repositionPanel()
+            }
+        } else {
+            panelWindow?.hide()
+        }
+    }
+
+    // ---------------- 光标锚点 → 候选窗位置 ----------------
+
+    private fun requestCursorMonitor() {
+        try {
+            currentInputConnection?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_MONITOR)
+            cursorMonitorRequested = true
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun cancelAnchorWait() {
+        anchorWaitSince = 0L
+        uiHandler.removeCallbacks(anchorRetryRunnable)
+    }
+
+    private fun startAnchorPoll() {
+        uiHandler.removeCallbacks(anchorPollRunnable)
+        uiHandler.postDelayed(anchorPollRunnable, ANCHOR_POLL_MS)
+    }
+
+    private fun stopAnchorPoll() {
+        uiHandler.removeCallbacks(anchorPollRunnable)
+    }
+
+    /** 光标/选区/上屏位置变化后调用：旧锚点不再可信。 */
+    private fun invalidateAnchor(requestUpdate: Boolean) {
+        textAnchorDirty = true
+        cancelAnchorWait()
+        if (requestUpdate) requestCursorMonitor()
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        // 输入法自己 setComposingText 引起的选区更新：组字区正好覆盖当前 raw，锚点仍可信。
+        // 个别输入框在组字刚建立时会先报一次光标仍在组字区起点的过渡态，这里一并视为自身更新，避免候选窗闪一下。
+        val ownComposing = composing && raw.isNotEmpty() && candidatesStart >= 0 &&
+            candidatesEnd - candidatesStart == raw.length &&
+            newSelStart == newSelEnd && newSelStart in candidatesStart..candidatesEnd
+        if (ownComposing) {
+            if (textAnchorDirty) requestCursorMonitor()
+            return
+        }
+        val changed = newSelStart != oldSelStart || newSelEnd != oldSelEnd ||
+            candidatesStart != candidatesEnd || composing
+        if (!changed) return
+        invalidateAnchor(true)
+        Log.d(TAG, "selection changed -> anchor dirty sel=$newSelStart..$newSelEnd cmp=$candidatesStart..$candidatesEnd raw=${raw.length}")
+        // 正在组字时若光标被移动/选区变了：先等新锚点，候选窗由 layoutCaretWindow 收起并在锚点到达后重定位
+        if (raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown) {
+            uiHandler.removeCallbacks(anchorRetryRunnable)
+            uiHandler.post {
+                val cw = caretWindow
+                if (cw != null && raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown) {
+                    layoutCaretWindow(cw, force = true)
+                }
+            }
+        }
+    }
+
+    override fun onUpdateCursorAnchorInfo(cursorAnchorInfo: CursorAnchorInfo?) {
+        super.onUpdateCursorAnchorInfo(cursorAnchorInfo)
+        if (cursorAnchorInfo == null) return
+        val ta = parseTextAnchor(cursorAnchorInfo) ?: return
+        val old = textAnchor
+        val wasDirty = textAnchorDirty
+        textAnchor = ta
+        textAnchorDirty = false
+        receivedAnchorThisInput = true
+        anchorFallbackMode = false
+        cancelAnchorWait()
+        if (usingOverlay && !softShown && !isInputViewShown && raw.isNotEmpty()) {
+            val cw = caretWindow ?: return
+            if (!cw.isShown()) {
+                layoutCaretWindow(cw, force = true)
+                return
+            }
+            val needAnchor = wasDirty || !caretUsedAnchor || old == null
+            // 和「上次定位用的锚点」比较而不是上一帧锚点：滚动/惯性滚动时每帧只移动几像素，
+            // 逐帧比较永远达不到阈值；和定位锚点累计比较才能持续跟随页面。
+            val ref = caretAnchor
+            val moved = ref != null && anchorMovedSignificantly(ref, ta)
+            if (!caretHasPos || needAnchor || moved) {
+                layoutCaretWindow(cw, force = true)
+            }
+        }
+    }
+
+    private fun parseTextAnchor(info: CursorAnchorInfo): TextAnchor? {
+        return try {
+            val m = info.matrix
+            val ih = info.insertionMarkerHorizontal
+            val it = info.insertionMarkerTop
+            val ib = info.insertionMarkerBottom
+            var caretXv = Float.NaN
+            var lineTop = Float.NaN
+            var lineBottom = Float.NaN
+            if (!ih.isNaN() && !it.isNaN() && !ib.isNaN()) {
+                val pts = floatArrayOf(ih, it, ih, ib)
+                m.mapPoints(pts)
+                caretXv = pts[0]
+                lineTop = pts[1]
+                lineBottom = pts[3]
+            }
+            // 组字起点：同一段拼音输入过程中位置固定，候选框不会跟着光标逐字右移
+            var compLeft = Float.NaN
+            val cs = info.composingTextStart
+            if (cs >= 0) {
+                val cb = info.getCharacterBounds(cs)
+                if (cb != null && cb.width() >= 0f) {
+                    val rr = RectF(cb)
+                    m.mapRect(rr)
+                    compLeft = rr.left
+                }
+            }
+            if (caretXv.isNaN()) {
+                val ss = info.selectionStart
+                if (ss >= 0) {
+                    val cb = info.getCharacterBounds(ss)
+                    if (cb != null) {
+                        val pts = floatArrayOf(cb.left, cb.top, cb.left, cb.bottom)
+                        m.mapPoints(pts)
+                        caretXv = pts[0]
+                        lineTop = pts[1]
+                        lineBottom = pts[3]
+                    }
+                }
+            }
+            if (caretXv.isNaN()) return null
+            var ed: RectF? = null
+            try {
+                val eb = info.editorBoundsInfo?.editorBounds
+                if (eb != null && eb.width() > 0f && eb.height() > 0f) {
+                    val rr = RectF(eb)
+                    m.mapRect(rr)
+                    ed = rr
+                }
+            } catch (_: Throwable) {
+            }
+            TextAnchor(
+                caretX = caretXv,
+                anchorX = if (!compLeft.isNaN()) compLeft else caretXv,
+                lineTop = lineTop,
+                lineBottom = lineBottom,
+                editor = ed
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun anchorMovedSignificantly(a: TextAnchor, b: TextAnchor): Boolean {
+        // 大编辑框（整页文档/笔记）边界可能完全不变，但光标行会移动：优先比较光标行坐标
+        if (!a.lineTop.isNaN() && !a.lineBottom.isNaN() && !b.lineTop.isNaN() && !b.lineBottom.isNaN()) {
+            if (abs(a.lineTop - b.lineTop) > dp(8) || abs(a.lineBottom - b.lineBottom) > dp(8)) return true
+        } else if (!a.lineBottom.isNaN() && !b.lineBottom.isNaN()) {
+            if (abs(a.lineBottom - b.lineBottom) > dp(8)) return true
+        }
+        val ea = a.editor
+        val eb = b.editor
+        return if (ea != null && eb != null) {
+            abs(ea.top - eb.top) > dp(8) || abs(ea.bottom - eb.bottom) > dp(8) || abs(ea.left - eb.left) > dp(8)
+        } else {
+            false
+        }
+    }
+
+    private fun screenMetrics(): Pair<Int, Int> {
+        return try {
+            val wm = getSystemService(WindowManager::class.java)
+            val b = wm.currentWindowMetrics.bounds
+            Pair(b.width(), b.height())
+        } catch (_: Throwable) {
+            val dm = resources.displayMetrics
+            Pair(dm.widthPixels, dm.heightPixels)
+        }
+    }
+
+    private fun screenInsets(): Pair<Int, Int> {
+        return try {
+            val wm = getSystemService(WindowManager::class.java)
+            val ins = wm.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            Pair(ins.top, ins.bottom)
+        } catch (_: Throwable) {
+            Pair(0, 0)
+        }
+    }
+
+    /** 返回 [x, y, usedAnchor(0/1)]。anchor 为 null 时只能使用底部兜底位置。 */
+    private fun computeCaretGeometry(
+        w: Int,
+        h: Int,
+        screenW: Int,
+        screenH: Int,
+        anchor: TextAnchor?
+    ): IntArray {
+        val insets = screenInsets()
+        val margin = dp(8)
+        val gap = dp(8)
+        val topLimit = insets.first + dp(6)
+        val bottomLimit = screenH - insets.second - dp(6)
+        val a = anchor
+        if (a == null) {
+            return intArrayOf(
+                ((screenW - w) / 2).coerceAtLeast(margin),
+                (screenH - insets.second - h - dp(12)).coerceAtLeast(topLimit),
+                0
+            )
+        }
+        // 水平：候选框左缘对齐组字起点（留一点内缩），并限制在屏幕安全区内
+        var x = (a.anchorX - dp(10)).toInt()
+        x = x.coerceIn(margin, max(margin, screenW - w - margin))
+        // 垂直：光标行优先（当前正在输入的那一行），放不下再放行的上方；
+        // 只有宿主没给出行坐标时才退回整个 editorBounds，避免整页编辑框把候选框甩到框顶/框底
+        var y = -1
+        if (!a.lineTop.isNaN() && !a.lineBottom.isNaN()) {
+            val below = a.lineBottom.toInt() + gap
+            val above = a.lineTop.toInt() - gap - h
+            y = when {
+                below + h <= bottomLimit -> below
+                above >= topLimit -> above
+                a.lineTop > screenH * 0.45f -> above
+                else -> below
+            }
+        }
+        if (y < 0) {
+            val ed = a.editor
+            if (ed != null && ed.width() > 0f && ed.height() > 0f) {
+                val below = ed.bottom.toInt() + gap
+                if (below + h <= bottomLimit) {
+                    y = below
+                } else {
+                    val above = ed.top.toInt() - gap - h
+                    if (above >= topLimit) y = above
+                }
+            }
+        }
+        if (y < 0) {
+            y = (screenH - insets.second - h - dp(12)).coerceAtLeast(topLimit)
+        }
+        y = y.coerceIn(topLimit, max(topLimit, bottomLimit - h))
+        return intArrayOf(x, y, 1)
+    }
+
+    /**
+     * 没有新鲜锚点时短等新锚点（通常 1~2 帧内随 onUpdateCursorAnchorInfo 到达），
+     * 到达即定位；超时才允许底部兜底，避免候选窗先闪到底部再跳回输入区域。
+     */
+    private fun waitForAnchor() {
+        val now = SystemClock.uptimeMillis()
+        if (anchorWaitSince == 0L) anchorWaitSince = now
+        val elapsed = now - anchorWaitSince
+        if (elapsed >= ANCHOR_WAIT_TIMEOUT_MS) {
+            anchorWaitSince = 0L
+            anchorFallbackMode = true
+            Log.i(TAG, "cursor anchor timeout ${elapsed}ms received=$receivedAnchorThisInput -> fallback")
+            val cw = caretWindow
+            if (cw != null && raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown) {
+                layoutCaretWindow(cw, force = true, allowFallback = true)
+            }
+            return
+        }
+        requestCursorMonitor()
+        uiHandler.removeCallbacks(anchorRetryRunnable)
+        uiHandler.postDelayed(anchorRetryRunnable, ANCHOR_RETRY_MS)
+    }
+
+    /**
+     * 定位并显示候选窗。
+     *  - 一段组字期间左缘锚点锁在组字起点 / 输入框上，不会跟着光标逐字右移；
+     *  - 卡片宽度按当前页候选自适应（参考微软拼音），候选变短时右缘收紧，最长 740dp；
+     *  - 锚点过期或尚未到达时先不画，等新锚点到达再显示；超时才兜底；
+     *  - force=true 时才允许在锚点刚到达或光标行/输入框明显滚动时重新定位；
+     *  - 几何尺寸不变时不会调用 WindowManager。
+     */
+    private fun layoutCaretWindow(cw: CaretCandidateWindow, force: Boolean, allowFallback: Boolean = false) {
+        if (!usingOverlay || raw.isEmpty()) return
+        val freshAnchor = if (textAnchorDirty) null else textAnchor
+        if (freshAnchor == null && !allowFallback) {
+            if (!anchorFallbackMode) {
+                if (cw.isShown()) {
+                    cw.hide()
+                    caretHasPos = false
+                    caretUsedAnchor = false
+                    caretAnchor = null
+                }
+                waitForAnchor()
+                return
+            }
+            // 宿主本次输入里从未给过锚点：直接兜底，避免每次按键都白等 90ms
+        }
+        if (freshAnchor != null) cancelAnchorWait()
+        val screen = screenMetrics()
+        val w = cw.desiredWidth(screen.first - dp(12))
+        val h = cw.desiredHeight()
+        if (w <= 0 || h <= 0) return
+        if (caretHasPos && cw.isShown() && !force && freshAnchor != null && caretUsedAnchor) {
+            // 已经在本次组字里按有效锚点定位过：只有尺寸变化（一般不会）才更新，位置保持不动
+            if (caretW == w && caretH == h) return
+        }
+        val geo = computeCaretGeometry(w, h, screen.first, screen.second, freshAnchor)
+        val x = geo[0]
+        val y = geo[1]
+        val usedAnchor = geo[2] == 1
+        if (caretHasPos && !force && caretUsedAnchor && !usedAnchor) return
+        if (caretHasPos && cw.isShown() && caretX == x && caretY == y && caretW == w && caretH == h) return
+        val ok = if (cw.isShown()) {
+            cw.moveTo(x, y, w, h)
+            true
+        } else {
+            cw.show(x, y, w, h)
+        }
+        if (ok) {
+            caretHasPos = true
+            caretUsedAnchor = usedAnchor
+            caretAnchor = if (usedAnchor) freshAnchor else null
+            caretX = x
+            caretY = y
+            caretW = w
+            caretH = h
+            startAnchorPoll()
+            Log.d(TAG, "caret layout x=$x y=$y w=$w h=$h anchor=$usedAnchor force=$force raw=${raw.length}")
+        } else {
+            stopAnchorPoll()
+            overlayFailed = true
+            caretHasPos = false
+            caretAnchor = null
+            uiHandler.post {
+                if (inputActive) updateBarVisibility()
+            }
+        }
+    }
+
+    // ---------------- 扩展面板 ----------------
+
+    private class PanelAnchor(
+        val centerX: Int, val top: Int, val bottom: Int, val width: Int, val preferAbove: Boolean
+    )
+
+    private fun collapsePanel() {
+        if (!panelExpanded) return
+        panelExpanded = false
+        panelPage = ExpandedPanelView.Page.MAIN
+        panelWindow?.hide()
+    }
+
+    private fun setPanelExpanded(expand: Boolean) {
+        if (!inputActive) return
+        if (expand) {
+            if (!Settings.canDrawOverlays(this) || overlayFailed) return
+            panelExpanded = true
+            panelPage = ExpandedPanelView.Page.MAIN
+            panelClipItems = if (isClipboardEnabled()) (clipStore?.all() ?: emptyList()) else emptyList()
+            panelPhrases = phraseStore?.load() ?: emptyList()
+            renderBar()
+            val a = panelAnchor()
+            if (a == null) {
+                panelExpanded = false
+                renderBar()
+                return
+            }
+            if (panelWindow == null) panelWindow = FloatingPanelWindow(this, panelListener)
+            updatePanelState()
+            panelWindow?.show(a.centerX, a.top, a.bottom, a.width, a.preferAbove)
+            Log.i(TAG, "panel expanded at cx=${a.centerX} top=${a.top} bottom=${a.bottom} w=${a.width} page=$panelPage")
+        } else {
+            panelExpanded = false
+            panelPage = ExpandedPanelView.Page.MAIN
+            panelWindow?.hide()
+            renderBar()
+        }
+    }
+
+    private fun updatePanelState() {
+        val soft = softShown || isInputViewShown
+        val dark = LiteTheme.isDark(this)
+        val accent = LiteTheme.current(this).themed(dark)
+        panelWindow?.setState(
+            ExpandedPanelView.State(
+                chineseMode = chineseMode,
+                mergedLayout = !resolveSplitLayout(),
+                softShowing = soft,
+                page = panelPage,
+                phrases = panelPhrases,
+                clipboard = panelClipItems,
+                clipboardEnabled = isClipboardEnabled(),
+                accent = accent.primary,
+                dark = dark
+            )
+        )
+    }
+
+    private fun panelAnchor(): PanelAnchor? {
+        if (softShown || isInputViewShown) {
+            val v = keyboardStrip ?: return null
+            val a = v.anchor() ?: return null
+            val loc = IntArray(2)
+            v.getLocationOnScreen(loc)
+            return PanelAnchor(
+                centerX = loc[0] + ((a.left + a.right) / 2f).toInt(),
+                top = loc[1] + a.top.toInt(),
+                bottom = loc[1] + a.bottom.toInt(),
+                width = (a.right - a.left).toInt(),
+                preferAbove = true
+            )
+        }
+        if (usingOverlay) {
+            val activeNow = raw.isNotEmpty() || candidates.isNotEmpty()
+            if (activeNow) {
+                val a = caretWindow?.anchor() ?: return null
+                return PanelAnchor(a.centerX, a.top, a.bottom, a.width, a.preferAbove)
+            }
+            val a = floatingBar?.anchor() ?: return null
+            return PanelAnchor(a.centerX, a.top, a.bottom, a.width, a.preferAbove)
+        }
+        return null
+    }
+
+    private fun repositionPanel() {
+        if (!panelExpanded) return
+        val a = panelAnchor() ?: return
+        val pw = panelWindow ?: return
+        if (!pw.isShown()) {
+            updatePanelState()
+            pw.show(a.centerX, a.top, a.bottom, a.width, a.preferAbove)
+        } else {
+            pw.reposition(a.centerX, a.top, a.bottom, a.width, a.preferAbove)
+        }
+    }
+
+    /** 收藏当前首选词：写入本地用户词库并设为该拼音的优先候选。 */
+    private fun favoriteFirstCandidate() {
+        ensureFreshSync()
+        if (!composing || candidates.isEmpty()) return
+        // 收藏「当前页」的第一个候选（翻到第 2 页时收藏的就是第 2 页的首选词）
+        val idx = page * PAGE_SIZE
+        val c = candidates.getOrNull(idx) ?: return
+        val key = raw.toString()
+        userDict?.addOrIncrement(c.text, key, 5)
+        userDict?.setPreferred(key, c.text)
+        try {
+            Toast.makeText(this, "已收藏：${c.text}", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+        }
+        Log.i(TAG, "favorite '$key' -> ${c.text}")
+        recompute(resetPage = true)
+    }
+
+    // ---------------- 输入会话回调 ----------------
+
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        collapsePanel()
+        inputActive = true
+        keyboardLayer = LAYER_LETTERS
+        shiftOn = false
+        capsLock = false
+        textAnchor = null
+        textAnchorDirty = true
+        receivedAnchorThisInput = false
+        anchorFallbackMode = false
+        cancelAnchorWait()
+        cursorMonitorRequested = false
+        clearState()
+        openDoubleQuote = true
+        openSingleQuote = true
+        refreshSoftKeyboard()
+        updateBarVisibility()
+        requestCursorMonitor()
+        Log.i(TAG, "onStartInput inst=$inst pkg=${attribute?.packageName} restarting=$restarting hw=${isHardwareKeyboardActive()}")
+    }
+
+    override fun onFinishInput() {
+        super.onFinishInput()
+        collapsePanel()
+        inputActive = false
+        pendingSoftShow = false
+        forceShowSoft = false
+        softShown = false
+        barWindowShown = false
+        keyboardLayer = LAYER_LETTERS
+        shiftOn = false
+        capsLock = false
+        textAnchor = null
+        textAnchorDirty = true
+        receivedAnchorThisInput = false
+        anchorFallbackMode = false
+        cancelAnchorWait()
+        cursorMonitorRequested = false
+        clearState()
+        usingOverlay = false
+        hideAllOverlays()
+        try {
+            setCandidatesViewShown(false)
+        } catch (_: Throwable) {
+        }
+        Log.i(TAG, "onFinishInput inst=$inst")
+    }
+
+    override fun onStartCandidatesView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartCandidatesView(info, restarting)
+        renderBar()
+    }
+
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        softShown = true
+        keyboardLayer = LAYER_LETTERS
+        shiftOn = false
+        capsLock = false
+        textAnchor = null
+        textAnchorDirty = true
+        receivedAnchorThisInput = false
+        anchorFallbackMode = false
+        cancelAnchorWait()
+        caretHasPos = false
+        caretUsedAnchor = false
+        refreshSoftKeyboard()
+        updateBarVisibility()
+        Log.i(TAG, "onStartInputView inst=$inst restarting=$restarting")
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        super.onFinishInputView(finishingInput)
+        collapsePanel()
+        stopAnchorPoll()
+        softShown = false
+        if (!pendingSoftShow) forceShowSoft = false
+        keyboardLayer = LAYER_LETTERS
+        shiftOn = false
+        capsLock = false
+        if (inputActive && !finishingInput) {
+            // 延后到下一帧再恢复悬浮候选条：回调里同步调用框架窗口方法可能导致 onFinishInputView 重入
+            Handler(Looper.getMainLooper()).post {
+                if (inputActive && !pendingSoftShow && !forceShowSoft && !softShown && !isInputViewShown) {
+                    invalidateAnchor(false)
+                    requestCursorMonitor()
+                    updateBarVisibility()
+                }
+            }
+        }
+        Log.i(TAG, "onFinishInputView inst=$inst finishing=$finishingInput")
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        collapsePanel()
+        floatingBar?.resetPosition()
+        caretWindow?.hide()
+        stopAnchorPoll()
+        caretHasPos = false
+        caretUsedAnchor = false
+        textAnchor = null
+        textAnchorDirty = true
+        receivedAnchorThisInput = false
+        anchorFallbackMode = false
+        cancelAnchorWait()
+        cursorMonitorRequested = false
+        // 深色/浅色切换或旋转后重新套用主题
+        applyAppearance()
+        refreshSoftKeyboard()
+        if (inputActive) {
+            updateBarVisibility()
+            requestCursorMonitor()
+        }
+    }
+
+    // ---------------- 状态工具 ----------------
+
+    private fun clearState() {
+        raw.setLength(0)
+        composing = false
+        candidates = emptyList()
+        candidatesRaw = ""
+        page = 0
+        candidateGen++
+        lastContextKey = null
+        resetSession()
+        shiftDownAlone = false
+        caretHasPos = false
+        caretUsedAnchor = false
+        textAnchorDirty = true
+        cancelAnchorWait()
+        stopAnchorPoll()
+        renderBar()
+    }
+
+    private fun resetSession() {
+        sessionInput = null
+        sessionParts.setLength(0)
+        sessionSteps = 0
+    }
+
+    private fun setComposingText(text: String) {
+        currentInputConnection?.setComposingText(text, 1)
+    }
+
+    private fun clearComposingText() {
+        val ic = currentInputConnection ?: return
+        ic.setComposingText("", 1)
+        ic.finishComposingText()
+    }
+
+    /**
+     * 请求重新计算候选：主线程绝不跑候选引擎，只把最新 raw 丢给后台线程；
+     * 多次快速按键时旧的未开始任务被移除、在途旧结果按代次丢弃，最终只渲染最后一下的结果。
+     */
+    private fun recompute(resetPage: Boolean = true) {
+        val eng = engine
+        val r = raw.toString()
+        if (resetPage) page = 0
+        candidateGen++
+        val gen = candidateGen
+        if (r.isEmpty()) {
+            candidates = emptyList()
+            candidatesRaw = ""
+            renderBar()
+            return
+        }
+        if (eng == null) {
+            candidates = emptyList()
+            candidatesRaw = ""
+            renderBar()
+            return
+        }
+        pendingRaw = r
+        pendingGen = gen
+        val ctx = if (isSmartContextEnabled()) lastContextKey else null
+        pendingContext = ctx
+        val h = candidateHandler
+        if (h == null) {
+            candidates = eng.candidates(r, PinyinEngine.CANDIDATE_LIMIT, ctx)
+            candidatesRaw = r
+            renderBar()
+            return
+        }
+        h.removeCallbacks(candidateTask)
+        h.post(candidateTask)
+    }
+
+    /** 上屏/翻页/收藏前保证候选与当前 raw 一致：若后台结果尚未回来（极快连按），就地同步算一次。 */
+    private fun ensureFreshSync() {
+        val r = raw.toString()
+        if (candidatesRaw == r) return
+        candidateGen++
+        val eng = engine
+        val ctx = if (isSmartContextEnabled()) lastContextKey else null
+        candidates = if (r.isNotEmpty() && eng != null) eng.candidates(r, PinyinEngine.CANDIDATE_LIMIT, ctx) else emptyList()
+        candidatesRaw = r
+        page = 0
+    }
+
+    // ---------------- 组字流程 ----------------
+
+    private fun startComposition(letter: Char) {
+        raw.setLength(0)
+        raw.append(letter)
+        composing = true
+        resetSession()
+        sessionInput = raw.toString()
+        setComposingText(raw.toString())
+        recompute()
+    }
+
+    private fun appendLetter(letter: Char) {
+        if (raw.length >= MAX_RAW) return
+        raw.append(letter)
+        if (sessionSteps == 0) sessionInput = raw.toString()
+        setComposingText(raw.toString())
+        recompute()
+    }
+
+    private fun backspaceInComposition() {
+        if (raw.isEmpty()) return
+        raw.deleteCharAt(raw.length - 1)
+        if (raw.isEmpty()) {
+            clearComposingText()
+            composing = false
+            candidates = emptyList()
+            candidatesRaw = ""
+            candidateGen++
+            page = 0
+            caretHasPos = false
+            caretUsedAnchor = false
+            resetSession()
+            renderBar()
+        } else {
+            if (sessionSteps == 0) sessionInput = raw.toString()
+            setComposingText(raw.toString())
+            recompute()
+        }
+    }
+
+    private fun cancelComposition() {
+        if (composing) clearComposingText()
+        clearState()
+    }
+
+    private fun commitRawText() {
+        val r = raw.toString()
+        if (r.isNotEmpty()) currentInputConnection?.commitText(r, 1)
+        clearState()
+    }
+
+    /** 组字中遇到需要「先上屏首选、再处理当前按键」的场景：保证组字状态彻底结束。 */
+    private fun commitFirstAndFlush() {
+        if (!composing) return
+        ensureFreshSync()
+        if (candidates.isNotEmpty()) selectCandidate(0) else commitRawText()
+        if (composing) commitRawText()
+    }
+
+    private fun selectCandidate(index: Int) {
+        ensureFreshSync()
+        val list = candidates
+        if (index !in list.indices) return
+        val ic = currentInputConnection ?: return
+        val c = list[index]
+        val priorRaw = raw.toString()
+
+        ic.commitText(c.text, 1)
+        learnCommit(c, index, priorRaw)
+
+        val consume = c.consume.coerceIn(0, raw.length)
+        raw.delete(0, consume)
+        if (raw.isEmpty()) {
+            composing = false
+            candidates = emptyList()
+            candidatesRaw = ""
+            candidateGen++
+            page = 0
+            finishSession()
+            renderBar()
+        } else {
+            setComposingText(raw.toString())
+            recompute()
+        }
+    }
+
+    private fun learnCommit(c: PinyinEngine.Candidate, indexInList: Int, priorRaw: String) {
+        val ud = userDict ?: return
+        if (sessionInput == null) sessionInput = priorRaw
+        sessionParts.append(c.text)
+        sessionSteps++
+
+        // 调频：词/字/整句都记在真实拼音 key 上（整句只收 16 字以内，避免词库膨胀；
+        // 这样常用整句、长短语反复上屏后也能逐渐排前）
+        val cps = c.text.codePointCount(0, c.text.length)
+        if (c.key.isNotEmpty() && cps <= 16) {
+            ud.addOrIncrement(c.text, c.key)
+        }
+        // 首选记忆：不是第一候选但用户主动选了，记住它
+        if (indexInList > 0 && c.consume >= priorRaw.length) {
+            ud.setPreferred(priorRaw, c.text)
+        }
+        // 本地上下文搭配：记录「上一个词 → 当前词」，供下一次打同音词时温和提权
+        if (isSmartContextEnabled()) {
+            val nextKey = ContextModel.tailKey(c.text)
+            val prev = lastContextKey
+            if (nextKey != null) {
+                if (!prev.isNullOrEmpty() && ContextModel.isLearnableNext(c.text)) {
+                    contextModel?.addPair(prev, c.text)
+                }
+                lastContextKey = nextKey
+            } else {
+                lastContextKey = null
+            }
+        } else {
+            lastContextKey = null
+        }
+    }
+
+    private fun finishSession() {
+        val ud = userDict ?: return
+        val input = sessionInput
+        val combined = sessionParts.toString()
+        if (input != null && sessionSteps >= 2 && combined.isNotEmpty() && input.length <= 40) {
+            val cps = combined.codePointCount(0, combined.length)
+            if (cps in 2..16) {
+                // 自造词 / 长短语：按最初输入的整串拼音记下来
+                ud.addOrIncrement(combined, input)
+                ud.setPreferred(input, combined)
+            }
+        }
+        resetSession()
+    }
+
+    private fun changePage(delta: Int) {
+        ensureFreshSync()
+        if ((!composing && raw.isEmpty()) || candidates.isEmpty()) return
+        val pageCount = (candidates.size + PAGE_SIZE - 1) / PAGE_SIZE
+        val p = page + delta
+        if (p < 0 || p >= pageCount) return
+        page = p
+        renderBar()
+    }
+
+    private fun toggleMode() {
+        commitFirstAndFlush()
+        chineseMode = !chineseMode
+        prefs?.edit()?.putBoolean(KEY_CHINESE, chineseMode)?.apply()
+        refreshSoftKeyboard()
+        renderBar()
+    }
+
+    private fun toggleSoftKeyboard() {
+        if (softShown || isInputViewShown || forceShowSoft) {
+            hideSoftKeyboard()
+        } else {
+            requestSoftShowExplicit()
+        }
+    }
+
+    /**
+     * 显式呼出软键盘（外接键盘时系统默认不弹，且点输入框时 App 窗口残留了「IME 可见」请求，
+     * 直接 requestShowSelf 会被系统当成重复请求取消）：先 requestHideSelf 清一次状态，延后一拍再请求显示。
+     */
+    private fun requestSoftShowExplicit() {
+        pendingSoftShow = true
+        forceShowSoft = false
+        try {
+            requestHideSelf(0)
+        } catch (_: Throwable) {
+        }
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (!pendingSoftShow) return@postDelayed
+            pendingSoftShow = false
+            if (!inputActive) return@postDelayed
+            forceShowSoft = true
+            prepareForSoftShow()
+            // flags = 1 即框架内部的 SHOW_EXPLICIT，表示「用户明确要求显示软键盘」
+            requestShowSelf(1)
+            updateInputViewShown()
+            Log.i(TAG, "requestSoftShowExplicit -> requested")
+        }, 140)
+    }
+
+    /** MainActivity 的「呼出 / 收起软键盘」测试按钮（外接键盘时系统默认不弹软键盘）。 */
+    fun toggleSoftForTest(): Boolean {
+        if (softShown || isInputViewShown || forceShowSoft) {
+            hideSoftKeyboard()
+            return false
+        }
+        requestSoftShowExplicit()
+        Log.i(TAG, "toggleSoftForTest -> show")
+        return true
+    }
+
+    /** 软键盘即将弹出：先把空闲小标签 / 输入中候选窗 / 框架 candidates view 收起，避免与软键盘重叠。 */
+    private fun prepareForSoftShow() {
+        collapsePanel()
+        usingOverlay = false
+        barWindowShown = false
+        hideAllOverlays()
+        try {
+            setCandidatesViewShown(false)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun hideSoftKeyboard() {
+        collapsePanel()
+        pendingSoftShow = false
+        forceShowSoft = false
+        keyboardLayer = LAYER_LETTERS
+        shiftOn = false
+        capsLock = false
+        requestHideSelf(0)
+        updateInputViewShown()
+        refreshSoftKeyboard()
+        renderBar()
+        Log.i(TAG, "hideSoftKeyboard")
+    }
+
+    // ---------------- 软键盘输入 ----------------
+
+    private fun commitPlain(text: String) {
+        if (text.isNotEmpty()) {
+            currentInputConnection?.commitText(text, 1)
+            lastContextKey = null
+        }
+    }
+
+    private fun resetShiftIfNeeded() {
+        if (shiftOn && !capsLock) {
+            shiftOn = false
+            refreshSoftKeyboard()
+        }
+    }
+
+    private fun softLetter(c: Char) {
+        val upper = shiftOn || capsLock
+        if (engine == null || !chineseMode) {
+            commitPlain(if (upper) c.uppercaseChar().toString() else c.toString())
+            resetShiftIfNeeded()
+            return
+        }
+        // 中文模式
+        if (composing) {
+            if (upper) {
+                // 与硬件一致：组字中 Shift/Caps+字母 = 先上屏首选，再输出大写字母
+                commitFirstAndFlush()
+                commitPlain(c.uppercaseChar().toString())
+                resetShiftIfNeeded()
+            } else {
+                appendLetter(c)
+            }
+            return
+        }
+        if (upper) {
+            commitPlain(c.uppercaseChar().toString())
+            resetShiftIfNeeded()
+        } else {
+            startComposition(c)
+        }
+    }
+
+    private fun softShiftTap() {
+        val now = SystemClock.uptimeMillis()
+        if (capsLock) {
+            capsLock = false
+            shiftOn = false
+        } else if (now - lastShiftTapAt < 320L) {
+            capsLock = true
+            shiftOn = false
+        } else {
+            shiftOn = !shiftOn
+        }
+        lastShiftTapAt = now
+        syncCapsUi()
+    }
+
+    private fun softShiftLong() {
+        capsLock = !capsLock
+        shiftOn = false
+        lastShiftTapAt = 0L
+        syncCapsUi()
+    }
+
+    private fun syncCapsUi() {
+        refreshSoftKeyboard()
+        renderBar()
+    }
+
+    private fun softBackspace() {
+        if (composing) {
+            backspaceInComposition()
+        } else {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+        }
+    }
+
+    private fun softSpace() {
+        if (composing) {
+            commitFirstAndFlush()
+        } else {
+            commitPlain(" ")
+        }
+    }
+
+    private fun softEnter() {
+        if (composing) {
+            commitRawText()
+            return
+        }
+        val opts = currentInputEditorInfo?.imeOptions ?: 0
+        val action = opts and EditorInfo.IME_MASK_ACTION
+        if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+            currentInputConnection?.performEditorAction(action)
+        } else {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+        }
+    }
+
+    private fun softPunct(kind: Int) {
+        val cn = chineseMode && isChinesePunctuationEnabled()
+        val text = when (kind) {
+            SoftKeyboardView.PUNCT_COMMA -> if (cn) "，" else ","
+            SoftKeyboardView.PUNCT_PERIOD -> if (cn) "。" else "."
+            else -> if (cn) "？" else "?"
+        }
+        commitFirstAndFlush()
+        commitPlain(text)
+    }
+
+    private fun softSymbol(text: String) {
+        commitFirstAndFlush()
+        commitPlain(text)
+    }
+
+    // ---------------- 硬件按键 ----------------
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        // 候选条窗口被系统隐藏过（例如按了返回键）时，下一次按键先把它恢复出来
+        if (inputActive && !barWindowShown) {
+            try {
+                updateBarVisibility()
+            } catch (_: Throwable) {
+            }
+        }
+        // 扩展面板打开时，敲任何非修饰键先收起面板（Esc 只关面板，不取消组字）
+        if (panelExpanded && keyCode !in MODIFIER_KEYCODES) {
+            val wasEsc = keyCode == KeyEvent.KEYCODE_ESCAPE
+            collapsePanel()
+            renderBar()
+            if (wasEsc) return true
+        }
+        // Ctrl / Alt / Meta 组合键全部透传，只有 Ctrl+Shift+空格 用来临时呼出/收起软键盘；
+        // Phase 3：Ctrl+V 由输入法直接把剪贴板文本上屏并记入历史，Ctrl+C/X 透传后补读剪贴板记历史。
+        if (event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
+            shiftDownAlone = false
+            if (keyCode == KeyEvent.KEYCODE_SPACE && event.isCtrlPressed && event.isShiftPressed) {
+                toggleSoftKeyboard()
+                return true
+            }
+            if (event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
+                if (keyCode == KeyEvent.KEYCODE_V) {
+                    val text = readSystemClipboardText()
+                    if (!text.isNullOrEmpty()) {
+                        collapsePanel()
+                        commitFirstAndFlush()
+                        currentInputConnection?.commitText(text, 1)
+                        lastContextKey = null
+                        recordClipboardText(text)
+                        Log.i(TAG, "ctrl+v paste len=${text.length}")
+                        return true
+                    }
+                } else if (keyCode == KeyEvent.KEYCODE_C || keyCode == KeyEvent.KEYCODE_X) {
+                    val handled = super.onKeyDown(keyCode, event)
+                    uiHandler.postDelayed({
+                        val t = readSystemClipboardText()
+                        if (recordClipboardText(t) && panelExpanded) {
+                            updatePanelState()
+                            repositionPanel()
+                        }
+                    }, 260L)
+                    return handled
+                }
+            }
+            return super.onKeyDown(keyCode, event)
+        }
+
+        // Caps Lock：切换大写锁定（锁定时字母直接输出大写，不再进入拼音组字）
+        if (keyCode == KeyEvent.KEYCODE_CAPS_LOCK) {
+            if (event.repeatCount == 0) {
+                capsLock = !capsLock
+                shiftDownAlone = false
+                if (!capsLock) shiftOn = false
+                syncCapsUi()
+                Log.i(TAG, "capsLock -> $capsLock")
+            }
+            return true
+        }
+
+        // 硬件状态里 Caps Lock 已开着（例如切回本输入法之前就打开了）时同步进来
+        if (event.isCapsLockOn && !capsLock) {
+            capsLock = true
+            shiftOn = false
+            syncCapsUi()
+        }
+
+        // Shift：按下时先不动作，抬起时如果期间没按别的键就切换中/英
+        if (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT) {
+            if (event.repeatCount == 0) shiftDownAlone = true
+            return super.onKeyDown(keyCode, event)
+        }
+
+        val shiftPressed = event.isShiftPressed
+        shiftDownAlone = false
+
+        if (engine == null) return super.onKeyDown(keyCode, event)
+
+        // ---- 字母键 ----
+        val letter = letterOf(keyCode)
+        if (letter != null) {
+            // 大写锁定开启时：标准 Caps 语义（Caps+Shift 输出小写），直接输出英文，不进入拼音组字
+            val upper = if (capsLock) !shiftPressed else shiftPressed
+            if (!chineseMode || capsLock) {
+                if (composing) commitFirstAndFlush()
+                commitPlain((if (upper) letter.uppercaseChar() else letter).toString())
+                return true
+            }
+            if (composing) {
+                if (shiftPressed) {
+                    // 组字中 Shift+字母：先上屏首选，再输出大写字母（不切换中英）
+                    commitFirstAndFlush()
+                    commitPlain(letter.uppercaseChar().toString())
+                    return true
+                }
+                appendLetter(letter)
+                return true
+            }
+            // 未组字时的 Shift+字母：直接输出大写英文，不进入拼音
+            if (shiftPressed) {
+                commitPlain(letter.uppercaseChar().toString())
+                return true
+            }
+            startComposition(letter)
+            return true
+        }
+
+        // ---- 空格 ----
+        if (keyCode == KeyEvent.KEYCODE_SPACE) {
+            if (composing) {
+                commitFirstAndFlush()
+                return true
+            }
+            return super.onKeyDown(keyCode, event)
+        }
+
+        // ---- 回车 ----
+        if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+            if (composing) {
+                commitRawText()
+                return true
+            }
+            return super.onKeyDown(keyCode, event)
+        }
+
+        // ---- 退格 ----
+        if (keyCode == KeyEvent.KEYCODE_DEL) {
+            if (composing) {
+                backspaceInComposition()
+                return true
+            }
+            return super.onKeyDown(keyCode, event)
+        }
+
+        // ---- Esc：取消组字；未组字时也吃掉，避免 Esc 透传到应用导致焦点丢失 ----
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            if (composing) cancelComposition()
+            return true
+        }
+
+        // ---- 组字中的翻页 / 数字选词 ----
+        if (composing) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_PAGE_UP -> {
+                    changePage(-1)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_PAGE_DOWN -> {
+                    changePage(1)
+                    return true
+                }
+            }
+            val d = digitOf(keyCode)
+            if (d == 0) {
+                changePage(1)
+                return true
+            }
+            if (d in 1..PAGE_SIZE) {
+                ensureFreshSync()
+                val idx = page * PAGE_SIZE + (d - 1)
+                if (idx < candidates.size) selectCandidate(idx)
+                return true
+            }
+            // 每页固定只有 7 个候选，8/9 不再选词，直接吞掉避免误输入
+            if (d in (PAGE_SIZE + 1)..9) return true
+        }
+
+        // ---- 中文模式下自动中文标点（可在设置里关闭，改为英文半角） ----
+        if (chineseMode) {
+            if (isChinesePunctuationEnabled()) {
+                val punct = chinesePunctuation(keyCode, shiftPressed)
+                if (punct != null) {
+                    commitFirstAndFlush()
+                    currentInputConnection?.commitText(punct, 1)
+                    lastContextKey = null
+                    return true
+                }
+            }
+            // 组字中遇到未映射的可打印键：先上屏首选，再让按键照常透传
+            if (composing && isLikelyPrintable(keyCode)) {
+                commitFirstAndFlush()
+                return super.onKeyDown(keyCode, event)
+            }
+        }
+
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_CAPS_LOCK) return true
+        if (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT) {
+            if (shiftDownAlone && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
+                shiftDownAlone = false
+                toggleMode()
+            }
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
+    private fun letterOf(keyCode: Int): Char? =
+        if (keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) 'a' + (keyCode - KeyEvent.KEYCODE_A) else null
+
+    private fun digitOf(keyCode: Int): Int = when (keyCode) {
+        KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_NUMPAD_0 -> 0
+        KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_NUMPAD_1 -> 1
+        KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_NUMPAD_2 -> 2
+        KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_NUMPAD_3 -> 3
+        KeyEvent.KEYCODE_4, KeyEvent.KEYCODE_NUMPAD_4 -> 4
+        KeyEvent.KEYCODE_5, KeyEvent.KEYCODE_NUMPAD_5 -> 5
+        KeyEvent.KEYCODE_6, KeyEvent.KEYCODE_NUMPAD_6 -> 6
+        KeyEvent.KEYCODE_7, KeyEvent.KEYCODE_NUMPAD_7 -> 7
+        KeyEvent.KEYCODE_8, KeyEvent.KEYCODE_NUMPAD_8 -> 8
+        KeyEvent.KEYCODE_9, KeyEvent.KEYCODE_NUMPAD_9 -> 9
+        else -> -1
+    }
+
+    private fun chinesePunctuation(keyCode: Int, shift: Boolean): String? = when (keyCode) {
+        KeyEvent.KEYCODE_COMMA -> if (shift) "《" else "，"
+        KeyEvent.KEYCODE_PERIOD -> if (shift) "》" else "。"
+        KeyEvent.KEYCODE_SLASH -> if (shift) "？" else "、"
+        KeyEvent.KEYCODE_SEMICOLON -> if (shift) "：" else "；"
+        KeyEvent.KEYCODE_APOSTROPHE -> {
+            if (shift) {
+                val s = if (openDoubleQuote) "“" else "”"
+                openDoubleQuote = !openDoubleQuote
+                s
+            } else {
+                val s = if (openSingleQuote) "‘" else "’"
+                openSingleQuote = !openSingleQuote
+                s
+            }
+        }
+        KeyEvent.KEYCODE_LEFT_BRACKET -> if (shift) "『" else "【"
+        KeyEvent.KEYCODE_RIGHT_BRACKET -> if (shift) "』" else "】"
+        KeyEvent.KEYCODE_BACKSLASH -> if (shift) "｜" else "、"
+        KeyEvent.KEYCODE_1 -> if (shift) "！" else null
+        KeyEvent.KEYCODE_4 -> if (shift) "￥" else null
+        else -> null
+    }
+
+    private fun isLikelyPrintable(keyCode: Int): Boolean = when (keyCode) {
+        KeyEvent.KEYCODE_COMMA, KeyEvent.KEYCODE_PERIOD, KeyEvent.KEYCODE_SLASH,
+        KeyEvent.KEYCODE_SEMICOLON, KeyEvent.KEYCODE_APOSTROPHE, KeyEvent.KEYCODE_LEFT_BRACKET,
+        KeyEvent.KEYCODE_RIGHT_BRACKET, KeyEvent.KEYCODE_BACKSLASH, KeyEvent.KEYCODE_GRAVE,
+        KeyEvent.KEYCODE_MINUS, KeyEvent.KEYCODE_EQUALS -> true
+        else -> false
+    }
+}

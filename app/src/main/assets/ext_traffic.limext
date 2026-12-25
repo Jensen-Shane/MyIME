@@ -1,0 +1,64 @@
+# name: 交通工程专业词
+# desc: 轻输入内置示例词包（长安大学交通工程方向常用词，可停用或删除）
+交通工程	jiao tong gong cheng	80000
+交通工程设施	jiao tong gong cheng she shi	80000
+交通量	jiao tong liang	80000
+交通流	jiao tong liu	80000
+交通密度	jiao tong mi du	80000
+交通规划	jiao tong gui hua	80000
+交通设计	jiao tong she ji	80000
+交通管理	jiao tong guan li	80000
+交通调查	jiao tong diao cha	80000
+交通仿真	jiao tong fang zhen	80000
+交通冲突	jiao tong chong tu	80000
+交通事故	jiao tong shi gu	80000
+交通分配	jiao tong fen pei	80000
+交通影响评价	jiao tong ying xiang ping jia	80000
+交通需求管理	jiao tong xu qiu guan li	80000
+道路勘测设计	dao lu kan ce she ji	80000
+道路勘测	dao lu kan ce	80000
+道路通行能力	dao lu tong xing neng li	80000
+道路勘测课程	dao lu kan ce ke cheng	70000
+通行能力	tong xing neng li	80000
+服务水平	fu wu shui ping	80000
+饱和度	bao he du	80000
+延误	yan wu	80000
+信号配时	xin hao pei shi	80000
+绿波带	lv bo dai	80000
+交叉口	jiao cha kou	80000
+环形交叉口	huan xing jiao cha kou	80000
+立交桥	li jiao qiao	80000
+高速公路	gao su gong lu	80000
+城市道路	cheng shi dao lu	80000
+快速路	kuai su lu	80000
+主干路	zhu gan lu	80000
+次干路	ci gan lu	80000
+支路	zhi lu	80000
+沥青路面	li qing lu mian	80000
+水泥混凝土	shui ni hun ning tu	80000
+交通标志	jiao tong biao zhi	80000
+交通标线	jiao tong biao xian	80000
+护栏	hu lan	80000
+防眩板	fang xuan ban	80000
+停车设施	ting che she shi	80000
+停车需求	ting che xu qiu	80000
+公共交通	gong gong jiao tong	80000
+轨道交通	gui dao jiao tong	80000
+智能交通	zhi neng jiao tong	80000
+车路协同	che lu xie tong	80000
+自动驾驶	zi dong jia shi	80000
+智能网联汽车	zhi neng wang lian qi che	80000
+车联网	che lian wang	80000
+高精地图	gao jing di tu	80000
+路侧单元	lu ce dan yuan	80000
+出行分布	chu xing fen bu	80000
+方式划分	fang shi hua fen	80000
+居民出行调查	ju min chu xing diao cha	80000
+起讫点	qi qi dian	80000
+行程车速	xing cheng che su	80000
+区间车速	qu jian che su	80000
+设计速度	she ji su du	80000
+运行速度	yun xing su du	80000
+路基路面	lu ji lu mian	80000
+桥梁工程	qiao liang gong cheng	80000
+隧道工程	sui dao gong cheng	80000

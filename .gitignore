@@ -1,0 +1,15 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.kotlin/
+*.apk
+*.aab
+*.keystore
+*.jks
+Thumbs.db
+.DS_Store
+# 含个人微信聊天界面，不随公开仓库上传
+docs/phase1/05-微信输入框.jpg

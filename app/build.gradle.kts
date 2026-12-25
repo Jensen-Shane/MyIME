@@ -1,0 +1,27 @@
+plugins {
+    id("com.android.application")
+}
+
+android {
+    namespace = "com.liteime.input"
+    compileSdk = 37
+
+    defaultConfig {
+        applicationId = "com.liteime.input"
+        minSdk = 36
+        targetSdk = 36
+        versionCode = 16
+        versionName = "0.9.6"
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        buildConfig = false
+        aidl = false
+        shaders = false
+    }
+}

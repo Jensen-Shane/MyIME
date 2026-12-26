@@ -19,10 +19,12 @@ import kotlin.math.min
 /**
  * Win11 微软拼音风格的候选条（纯 framework 自绘）。
  *
- *  - 输入中：浅色 WinUI 卡片（小圆角 8dp + 细描边 + 轻微投影），
- *    一页固定最多 7 个候选（「1 词」列式排布，首个候选带蓝色竖条 + 浅灰选中底），
+ *  - 输入中：紧凑的 WinUI 卡片（小圆角 8dp + 细描边 + 轻微投影，高 46dp/总高 54dp），
+ *    一页固定最多 7 个候选，全状态统一 16sp 字号（不靠缩字号/省略号硬塞长词）。
+ *    宽度按候选自然内容紧凑排布（列间固定小间距，不再把剩余宽度均摊成大片空白）；
+ *    拼音默认由宿主输入框自身显示；只有宿主（如 WPS Qt 编辑器）不绘制预编辑时，
+ *    才在候选卡片上方显示一条独立的紧凑拼音胶囊（不增加候选条宽度）。
  *    右侧为扩展栏：‹ 翻页 / › 翻页 / 收藏首选词 / 展开快捷面板。
- *    独立悬浮候选窗（wrapCard=true）按当前页候选宽度收紧卡片，最多 740dp，不留半屏空白；
  *    嵌在软键盘顶部的候选条（wrapCard=false）仍占满整条宽度。
  *  - 空闲时：缩成一个很小的浅色圆角标签「中 拼音」，不再是大黑胶囊。
  *  - draggable=true：悬浮窗宿主，左侧保留很淡的 6 点拖动把手。
@@ -52,7 +54,9 @@ class CandidateStripView(
         val pageCount: Int = 1,
         val total: Int = 0,
         val expanded: Boolean = false,
-        val capsLock: Boolean = false
+        val capsLock: Boolean = false,
+        /** 宿主不绘制预编辑（如 WPS Qt 编辑器）时，在候选卡片上方显示紧凑拼音胶囊。 */
+        val showPreedit: Boolean = false
     )
 
     /** 卡片在视图内的位置（供服务计算扩展面板的锚点）。 */
@@ -72,23 +76,31 @@ class CandidateStripView(
 
     // ---- WinUI3 风格尺寸 ----
     private val outerPadV = dp(4f)
+    /** 输入中卡片高度 / 总高 54dp（与微软拼音候选条一致，与 LiteImeService.STRIP_HEIGHT_DP 保持一致）。 */
     private val activeH = dp(46f)
     private val idleH = dp(32f)
     private val sideMargin = dp(10f)
-    /** 输入中候选卡片的最大宽度（dp）。悬浮候选窗按本页候选内容自适应收缩，最多到该宽度（参考微软拼音候选条）。 */
-    private val maxActiveWidth = dp(740f)
+    /** 宿主不绘制预编辑时的独立拼音胶囊：高 30dp，与候选卡片间隔 5dp。 */
+    private val preeditH = dp(30f)
+    private val preeditGap = dp(5f)
+    private val preeditPadH = dp(12f)
+    private val preeditMinW = dp(96f)
+    /** 候选统一字号：与微软拼音一致，不随长句候选缩字号。 */
+    private val activeFontSp = 16f
+    private val preeditFontSp = 15f
     private val radius = dp(8f)
     private val handleZoneW = dp(24f)
     private val leftPadDraggable = dp(20f)
     private val leftPadPlain = dp(8f)
     private val idleChevW = dp(26f)
-    private val iconW = dp(36f)
-    private val divGap = dp(4f)
+    private val iconW = dp(32f)
+    private val divGap = dp(3f)
     private val divW = dp(1f)
-    private val rightPad = dp(4f)
-    private val candPadStart = dp(9f)
-    private val candPadEnd = dp(6f)
-    private val numGap = dp(4f)
+    private val rightPad = dp(2f)
+    private val candPadStart = dp(8f)
+    private val candPadEnd = dp(4f)
+    private val colGap = dp(10f)
+    private val numGap = dp(3f)
 
     // ---- WinUI 风格配色（浅色 / 深色由 applyTheme 切换） ----
     private var isDarkTheme = false
@@ -149,6 +161,11 @@ class CandidateStripView(
         color = cHint
         textSize = sp(15f)
     }
+    private val preeditPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = cText
+        textSize = sp(preeditFontSp)
+        typeface = Typeface.DEFAULT
+    }
     private val idleModePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = sp(13f)
         typeface = Typeface.DEFAULT_BOLD
@@ -195,6 +212,8 @@ class CandidateStripView(
     )
 
     private val hits = ArrayList<Hit>(16)
+    /** 同一次组字内只增不减的卡片最小宽度（px），由服务在组字会话里维护，避免逐键宽度回缩抖动。 */
+    var minActiveWidth: Float = 0f
     private var cardLeft = 0f
     private var cardTop = 0f
     private var cardRight = 0f
@@ -212,16 +231,17 @@ class CandidateStripView(
         return rightPad + iconW * 4f + block * 3f
     }
 
+    private fun usePreeditCapsule(): Boolean = wrapCard && state.showPreedit && isActive()
+
     fun setState(newState: State) {
         if (newState == state) return
-        val old = state
-        val activeChanged = (newState.composing.isNotEmpty() || newState.candidates.isNotEmpty()) != isActive()
+        val oldActive = isActive()
+        val oldPreedit = usePreeditCapsule()
+        val newActive = newState.composing.isNotEmpty() || newState.candidates.isNotEmpty()
+        val newPreedit = wrapCard && newState.showPreedit && newActive
         state = newState
-        // 激活态下候选内容 / 翻页变化也会改变自适应宽度，需要重新测量
-        val widthInputsChanged = newState.candidates != old.candidates ||
-            newState.composing != old.composing ||
-            newState.page != old.page
-        if (activeChanged || widthInputsChanged) requestLayout()
+        // 只有活跃/非活跃切换或预编辑胶囊出现/消失才触发重新测量；候选文字变化只重绘
+        if (oldActive != newActive || oldPreedit != newPreedit) requestLayout()
         invalidate()
     }
 
@@ -279,6 +299,7 @@ class CandidateStripView(
         iconStroke.color = cIcon
         handlePaint.color = cHandle
         candPaint.color = cText
+        preeditPaint.color = cText
         numPaint.color = cNum
         hintPaint.color = cHint
         idleHintPaint.color = cIdleText
@@ -287,7 +308,8 @@ class CandidateStripView(
 
     fun desiredHeight(): Int {
         val bar = if (isActive()) activeH else idleH
-        return ceil((bar + outerPadV * 2f).toDouble()).toInt()
+        val pre = if (usePreeditCapsule()) preeditH + preeditGap else 0f
+        return ceil((bar + outerPadV * 2f + pre).toDouble()).toInt()
     }
 
     fun desiredWidth(maxWidth: Int): Int {
@@ -303,8 +325,11 @@ class CandidateStripView(
         if (maxW <= 0f) return null
         val plan = buildPlan(maxW)
         val left = if (edgeToEdge()) 0f else (width - plan.pillW) / 2f
-        val top = (height - plan.pillH) / 2f
-        return Anchor(left, top, left + plan.pillW, top + plan.pillH)
+        val pre = plan.active && usePreeditCapsule()
+        val top = if (edgeToEdge() && plan.active) outerPadV + if (pre) preeditH + preeditGap else 0f else (height - plan.pillH) / 2f
+        val anchorTop = if (pre) 0f else top
+        val anchorBottom = if (pre) outerPadV + preeditH + preeditGap + plan.pillH else top + plan.pillH
+        return Anchor(left, anchorTop, left + plan.pillW, anchorBottom)
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -315,25 +340,6 @@ class CandidateStripView(
         val h = if (hMode == MeasureSpec.EXACTLY) hSize else desiredHeight()
         val w = if (wMode == MeasureSpec.UNSPECIFIED) desiredWidth(wSize) else wSize
         setMeasuredDimension(w, h)
-    }
-
-    private fun ellipsizeChars(text: String, maxChars: Int): String {
-        val cps = text.codePointCount(0, text.length)
-        if (cps <= maxChars) return text
-        val end = text.offsetByCodePoints(0, maxChars - 1)
-        return text.substring(0, end) + "…"
-    }
-
-    private fun ellipsizeWidth(text: String, paint: TextPaint, maxW: Float): String {
-        if (maxW <= 0f) return ""
-        if (paint.measureText(text) <= maxW) return text
-        var end = text.length
-        while (end > 0) {
-            end -= Character.charCount(text.codePointBefore(end))
-            val candidate = text.substring(0, end).trimEnd() + "…"
-            if (paint.measureText(candidate) <= maxW) return candidate
-        }
-        return "…"
     }
 
     private fun buildPlan(maxWidth: Float): Plan {
@@ -362,85 +368,102 @@ class CandidateStripView(
 
         val tb = toolbarTotalW()
         val n = state.candidates.size.coerceAtMost(PAGE_SIZE)
-        val maxCardW = min(maxWidth, maxActiveWidth)
-        // 只有独立悬浮候选窗（wrapCard / 可拖动悬浮窗）按内容收紧；软键盘顶部候选条仍占满整条。
         val compact = edgeToEdge()
+        candPaint.textSize = sp(activeFontSp)
         if (n == 0) {
-            val hint = "无候选"
-            hintPaint.textSize = sp(15f)
-            val cardW = if (compact) {
-                min(maxCardW, lp + tb + hintPaint.measureText(hint) + dp(6f))
-            } else {
-                maxCardW
-            }
-            return Plan(true, cardW, activeH, 15f, emptyList(), hint, "", "", 0f, 0f)
+            val emptyW = min(maxWidth, if (compact) dp(180f) else maxWidth)
+            return Plan(true, emptyW, activeH, activeFontSp, emptyList(), "无候选", "", "", 0f, 0f)
         }
 
-        val availableCand = max(1f, maxCardW - lp - tb)
-        var font = 19f
-        var widths: FloatArray? = null
-        var texts: List<String>? = null
-        var candSum = 0f
-        while (font >= 13.5f) {
-            candPaint.textSize = sp(font)
-            val ws = FloatArray(n)
-            val ts = ArrayList<String>(n)
-            var sum = 0f
-            for (i in 0 until n) {
-                val t = ellipsizeChars(state.candidates[i], 12)
-                val tw = candPaint.measureText(t)
-                val nw = numPaint.measureText((i + 1).toString())
-                val w = candPadStart + nw + numGap + tw + candPadEnd
-                ws[i] = w
-                ts.add(t)
-                sum += w
-            }
-            if (sum <= availableCand) {
-                widths = ws
-                texts = ts
-                candSum = sum
-                break
-            }
-            font -= 0.5f
+        // 内容驱动紧凑布局：每列按自然宽度（序号 + 完整候选文字 + 内边距）排布，列间固定小间距。
+        // 不再按输入长度固定 500/545/590dp，也不再把剩余宽度均摊给当前列——候选少时自动收紧，
+        // 候选满 7 项时自然铺满，不出现大片空白或撑出屏幕。不缩字号、不省略号。
+        val ws = FloatArray(n)
+        var naturalSum = 0f
+        for (i in 0 until n) {
+            val nw = numPaint.measureText((i + 1).toString())
+            val tw = candPaint.measureText(state.candidates[i])
+            val w = candPadStart + nw + numGap + tw + candPadEnd
+            ws[i] = w
+            naturalSum += w
         }
-        val cardW: Float
-        if (widths == null || texts == null) {
-            // 7 个长候选放不下：用最大宽度等分省略（与原先一致）
-            font = 13.5f
-            candPaint.textSize = sp(font)
-            cardW = maxCardW
-            val avail = max(1f, cardW - lp - tb)
-            val per = avail / n
-            val ws = FloatArray(n)
-            val ts = ArrayList<String>(n)
-            for (i in 0 until n) {
-                val nw = numPaint.measureText((i + 1).toString())
-                val inner = max(0f, per - candPadStart - nw - numGap - candPadEnd)
-                val t = ellipsizeWidth(state.candidates[i], candPaint, inner)
-                val tw = candPaint.measureText(t)
-                ws[i] = min(per, candPadStart + nw + numGap + tw + candPadEnd)
-                ts.add(t)
+        val gapTotal = colGap * (n - 1)
+        val naturalContent = lp + naturalSum + gapTotal + tb
+        val boxW: Float
+        val gapUsed: Float
+        val colWidths: FloatArray
+        if (compact) {
+            if (naturalContent <= maxWidth + 0.5f) {
+                val floorW = min(minActiveWidth, maxWidth)
+                boxW = max(naturalContent, floorW)
+                gapUsed = colGap
+                colWidths = ws
+            } else {
+                boxW = maxWidth
+                gapUsed = 0f
+                val avail = max(1f, boxW - lp - tb)
+                colWidths = allocateWidths(ws, avail, min(dp(28f), avail / n))
             }
-            widths = ws
-            texts = ts
         } else {
-            // 参考微软拼音：卡片宽度 = 候选实际宽度 + 工具栏，最多不超过 maxActiveWidth，
-            // 短候选（如 7 个单字）不再留下半屏空白。
-            cardW = if (compact) {
-                min(maxCardW, lp + tb + candSum + dp(4f))
+            // 软键盘顶部候选条占满整宽，但候选仍按自然宽度靠左紧凑排列，工具栏贴右
+            boxW = maxWidth
+            if (naturalContent <= maxWidth + 0.5f) {
+                gapUsed = colGap
+                colWidths = ws
             } else {
-                maxCardW
+                gapUsed = 0f
+                val avail = max(1f, boxW - lp - tb)
+                colWidths = allocateWidths(ws, avail, min(dp(28f), avail / n))
             }
         }
-
         val slots = ArrayList<CandSlot>(n)
         var x = lp
         for (i in 0 until n) {
-            val nw = numPaint.measureText((i + 1).toString())
-            slots.add(CandSlot(x, widths[i], nw, (i + 1).toString(), texts[i]))
-            x += widths[i]
+            val num = (i + 1).toString()
+            val nw = numPaint.measureText(num)
+            slots.add(CandSlot(x, colWidths[i], nw, num, state.candidates[i]))
+            x += colWidths[i] + gapUsed
         }
-        return Plan(true, cardW, activeH, font, slots, "", "", "", 0f, 0f)
+        return Plan(true, boxW, activeH, activeFontSp, slots, "", "", "", 0f, 0f)
+    }
+
+    /** 按自然宽度比例分配列宽，低于最小列宽的先固定，其余列再按比例分摊剩余宽度。 */
+    private fun allocateWidths(want: FloatArray, total: Float, minEach: Float): FloatArray {
+        val n = want.size
+        val out = FloatArray(n)
+        val active = BooleanArray(n) { true }
+        var remaining = total
+        var activeCount = n
+        for (round in 0 until n) {
+            var sum = 0f
+            for (i in 0 until n) if (active[i]) sum += want[i].coerceAtLeast(0.01f)
+            var pinned = false
+            for (i in 0 until n) {
+                if (!active[i]) continue
+                val share = if (sum > 0f) remaining * want[i].coerceAtLeast(0.01f) / sum else remaining / activeCount
+                if (share < minEach && activeCount > 1) {
+                    out[i] = minEach
+                    remaining -= minEach
+                    active[i] = false
+                    activeCount--
+                    pinned = true
+                }
+            }
+            if (!pinned) {
+                var assigned = 0f
+                var lastActive = -1
+                for (i in 0 until n) {
+                    if (!active[i]) continue
+                    val w = if (sum > 0f) remaining * want[i].coerceAtLeast(0.01f) / sum else remaining / activeCount
+                    out[i] = w
+                    assigned += w
+                    lastActive = i
+                }
+                if (lastActive >= 0) out[lastActive] += remaining - assigned
+                break
+            }
+        }
+        return out
     }
 
     private fun baseline(paint: Paint, cy: Float): Float = cy - (paint.ascent() + paint.descent()) / 2f
@@ -453,7 +476,9 @@ class CandidateStripView(
         val maxW = if (edgeToEdge()) viewW else viewW - sideMargin * 2f
         val plan = buildPlan(maxW)
         val left = if (edgeToEdge()) 0f else (viewW - plan.pillW) / 2f
-        val top = (viewH - plan.pillH) / 2f
+        val preActive = plan.active && usePreeditCapsule()
+        val preBlock = if (preActive) preeditH + preeditGap else 0f
+        val top = if (edgeToEdge() && plan.active) outerPadV + preBlock else (viewH - plan.pillH) / 2f
         val right = left + plan.pillW
         val bottom = top + plan.pillH
         cardLeft = left
@@ -466,6 +491,9 @@ class CandidateStripView(
         canvas.drawRoundRect(left, top + dp(1.5f), right, bottom + dp(1.5f), r, r, shadowPaint)
         canvas.drawRoundRect(left, top, right, bottom, r, r, cardPaint)
         canvas.drawRoundRect(left, top, right, bottom, r, r, strokePaint)
+        if (preActive) {
+            drawPreeditCapsule(canvas, left, plan.pillW, top - preeditGap - preeditH)
+        }
 
         val cy = (top + bottom) / 2f
         hits.clear()
@@ -477,36 +505,65 @@ class CandidateStripView(
 
         if (draggable) drawHandle(canvas, left, cy)
 
+        val candTop = top + dp(3f)
+        val candBottom = bottom - dp(3f)
+        val candCy = cy
+
         // 候选区
         if (plan.slots.isEmpty()) {
             val hx = left + leftPad()
             hintPaint.textSize = sp(15f)
-            canvas.drawText(plan.hint, hx, baseline(hintPaint, cy), hintPaint)
+            canvas.drawText(plan.hint, hx, baseline(hintPaint, candCy), hintPaint)
         }
         for ((i, slot) in plan.slots.withIndex()) {
             val sx = left + slot.x
-            val sr = RectF(sx + dp(1f), top + dp(3f), sx + slot.w - dp(1f), bottom - dp(3f))
+            val sr = RectF(sx + dp(1f), candTop + dp(1f), sx + slot.w - dp(1f), candBottom - dp(1f))
             val pressed = hitDown?.kind == K_CAND && hitDown?.index == i
             when {
                 pressed -> canvas.drawRoundRect(sr, dp(6f), dp(6f), pressedPaint)
                 i == 0 -> canvas.drawRoundRect(sr, dp(6f), dp(6f), selPaint)
             }
             if (i == 0) {
-                val ar = RectF(sx + dp(4f), cy - dp(8f), sx + dp(7f), cy + dp(8f))
+                val ar = RectF(sx + dp(4f), candCy - dp(8f), sx + dp(7f), candCy + dp(8f))
                 canvas.drawRoundRect(ar, dp(1.5f), dp(1.5f), accentPaint)
             }
             val numX = sx + candPadStart
-            canvas.drawText(slot.number, numX, baseline(numPaint, cy), numPaint)
+            canvas.drawText(slot.number, numX, baseline(numPaint, candCy), numPaint)
             val tx = numX + slot.numW + numGap
             candPaint.textSize = sp(plan.fontSp)
             canvas.save()
-            canvas.clipRect(tx, top, sx + slot.w - candPadEnd + dp(1f), bottom)
-            canvas.drawText(slot.text, tx, baseline(candPaint, cy), candPaint)
+            canvas.clipRect(tx, candTop, sx + slot.w - candPadEnd + dp(1f), candBottom)
+            canvas.drawText(slot.text, tx, baseline(candPaint, candCy), candPaint)
             canvas.restore()
-            hits.add(Hit(sx, top, sx + slot.w, bottom, K_CAND, i) { listener.onSelect(i) })
+            hits.add(Hit(sx, candTop, sx + slot.w, candBottom, K_CAND, i) { listener.onSelect(i) })
         }
 
         drawToolbar(canvas, plan, left, top, bottom, cy)
+    }
+
+    /**
+     * 宿主不绘制预编辑（如 WPS Qt 编辑器）时的独立拼音胶囊：
+     * 位于候选卡片上方、宽度不增加候选条宽度；拼音太长时横向滚动并保持末尾/光标处可见。
+     */
+    private fun drawPreeditCapsule(canvas: Canvas, left: Float, maxCapW: Float, capTop: Float) {
+        val text = state.composing
+        if (text.isEmpty()) return
+        preeditPaint.textSize = sp(preeditFontSp)
+        val tw = preeditPaint.measureText(text)
+        val capW = min(maxCapW, max(preeditMinW, tw + preeditPadH * 2f))
+        val capLeft = left
+        val capRight = left + capW
+        val capBottom = capTop + preeditH
+        val rr = RectF(capLeft, capTop, capRight, capBottom)
+        canvas.drawRoundRect(rr, dp(10f), dp(10f), selPaint)
+        canvas.drawRoundRect(rr, dp(10f), dp(10f), strokePaint)
+        val availText = max(0f, capW - preeditPadH * 2f)
+        val tx = if (tw <= availText) capLeft + preeditPadH else capLeft + preeditPadH - (tw - availText)
+        val ty = baseline(preeditPaint, (capTop + capBottom) / 2f)
+        canvas.save()
+        canvas.clipRect(capLeft + preeditPadH, capTop, capRight - preeditPadH, capBottom)
+        canvas.drawText(text, tx, ty, preeditPaint)
+        canvas.restore()
     }
 
     private fun drawIdle(canvas: Canvas, plan: Plan, left: Float, top: Float, right: Float, bottom: Float, cy: Float) {

@@ -110,6 +110,24 @@ class LiteImeService : InputMethodService() {
     private var candidatesRaw = ""
     private var page = 0
 
+    // ---- 宿主兼容档案 & 输入事务（0.9.8：从底层避免拼音丢失 / 候选窗闪烁 / 宽度乱跳） ----
+    private var hostCompat: HostCompat? = null
+    private var hostKey: String = "unknown|0"
+    private var hostInputType = 0
+    private var hostProfile = HostCompat.Profile()
+    /** 本次输入会话内已确认宿主不上报 CursorAnchorInfo：后续按键直接稳定兜底，不再等 90ms。 */
+    private var hostAnchorAbsentThisInput = false
+    /** 同一次组字内只增不减的候选条宽度（px），换新组字时清零。 */
+    private var compositionMaxWidth = 0
+    /** 无锚点兜底显示时锁定的左缘，避免候选条随宽度变化左右乱跳。 */
+    private var compositionLeftLocked: Int? = null
+    /** 嵌套 InputConnection 批量编辑深度：>0 时忽略宿主同步回调引发的重排/隐藏。 */
+    private var hostMutationDepth = 0
+    /** 新组字时最多做两次“宿主是否真的接收 composing text”的探测。 */
+    private var probeBudget = 0
+    private var caretLayoutScheduled = false
+    private var caretLayoutForce = false
+
     // ---- 候选异步计算 ----
     private val uiHandler = Handler(Looper.getMainLooper())
     private var workerThread: HandlerThread? = null
@@ -165,12 +183,14 @@ class LiteImeService : InputMethodService() {
     )
 
     private var textAnchor: TextAnchor? = null
-    /** 光标移动 / 上屏 / 切换输入框后旧锚点失效，等新的 CursorAnchorInfo 到达再定位。 */
+    /** 光标移动 / 上屏 / 切换输入框后旧锚点需要刷新；保留上一有效锚点继续定位，绝不因暂时没有新锚点就把候选窗丢到底部。 */
     private var textAnchorDirty = true
     private var caretHasPos = false
     private var caretUsedAnchor = false
     /** 上次真正用于给候选窗定位的锚点：滚动时逐帧锚点变化很小，必须和它累计比较才能触发跟随。 */
     private var caretAnchor: TextAnchor? = null
+    /** 候选框当前放在光标行上方还是下方：一次组字过程中加滞回，避免滚动/行高微小变化导致上下反复翻转。 */
+    private var caretAboveLocked: Boolean? = null
     private var caretX = 0
     private var caretY = 0
     private var caretW = 0
@@ -180,11 +200,20 @@ class LiteImeService : InputMethodService() {
     private var anchorWaitSince = 0L
     /** 本次输入会话内是否收到过任何有效锚点；没收到过说明宿主可能不支持，后续直接兜底。 */
     private var receivedAnchorThisInput = false
-    private var anchorFallbackMode = false
     private val anchorRetryRunnable = Runnable {
         val cw = caretWindow ?: return@Runnable
         if (raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown) {
             layoutCaretWindow(cw, force = true)
+        }
+    }
+    /** 同一帧内多次锚点回调合并成一次窗口更新，避免滚动/输入时频繁 updateViewLayout 造成抖动。 */
+    private val caretLayoutRunnable = Runnable {
+        caretLayoutScheduled = false
+        val forceNow = caretLayoutForce
+        caretLayoutForce = false
+        val cw = caretWindow ?: return@Runnable
+        if (raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown && inputActive) {
+            layoutCaretWindow(cw, force = forceNow)
         }
     }
     /**
@@ -194,6 +223,7 @@ class LiteImeService : InputMethodService() {
     private val anchorPollRunnable = object : Runnable {
         override fun run() {
             if (!inputActive || raw.isEmpty() || !usingOverlay || softShown || isInputViewShown) return
+            if (!hostProfile.cursorAnchor || hostAnchorAbsentThisInput) return
             val cw = caretWindow
             if (cw == null || !cw.isShown()) return
             try {
@@ -391,6 +421,7 @@ class LiteImeService : InputMethodService() {
         super.onCreate()
         Log.i(TAG, "onCreate inst=$inst")
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        hostCompat = HostCompat(prefs!!)
         chineseMode = prefs?.getBoolean(KEY_CHINESE, true) ?: true
         active = this
         val wt = HandlerThread("LiteImeCand").also { it.start() }
@@ -445,9 +476,13 @@ class LiteImeService : InputMethodService() {
     override fun onDestroy() {
         Log.i(TAG, "onDestroy inst=$inst")
         if (active === this) active = null
+        // 服务销毁前把防抖中的学习记录同步落盘
+        flushLearningData()
         hidingOverlays = true
+        uiHandler.removeCallbacks(caretLayoutRunnable)
+        caretLayoutScheduled = false
         floatingBar?.hide()
-        caretWindow?.hide()
+        caretWindow?.release()
         panelWindow?.hide()
         unregisterClipboardListener()
         workerThread?.quitSafely()
@@ -547,6 +582,21 @@ class LiteImeService : InputMethodService() {
     fun onOverlaySettingsChanged() {
         floatingBar?.applyOverlaySettings()
         caretWindow?.applyOverlayOpacity()
+    }
+
+    /**
+     * 立即把输入法内存里尚未落盘的学习记录（用户词库 + 上下文搭配）写入磁盘。
+     * 供设置页查看/清空、导出备份、恢复备份前以及服务销毁时调用。
+     */
+    fun flushLearningData() {
+        try {
+            userDict?.flush()
+        } catch (_: Throwable) {
+        }
+        try {
+            contextModel?.flush()
+        } catch (_: Throwable) {
+        }
     }
 
     /** 设置页查看 / 删除 / 清空用户词库后调用：重新从磁盘加载，缓存自动失效。 */
@@ -731,7 +781,7 @@ class LiteImeService : InputMethodService() {
         suppressPanelAutoCollapse = true
         try {
             commitFirstAndFlush()
-            currentInputConnection?.commitText(text, 1)
+            commitTextToHost(text)
             lastContextKey = null
         } finally {
             suppressPanelAutoCollapse = false
@@ -812,8 +862,14 @@ class LiteImeService : InputMethodService() {
     private fun hideAllOverlays() {
         hidingOverlays = true
         try {
+            uiHandler.removeCallbacks(caretLayoutRunnable)
+            caretLayoutScheduled = false
+            caretLayoutForce = false
             floatingBar?.hide()
-            caretWindow?.hide()
+            caretWindow?.release()
+            compositionMaxWidth = 0
+            compositionLeftLocked = null
+            caretWindow?.view?.minActiveWidth = 0f
         } finally {
             hidingOverlays = false
         }
@@ -822,6 +878,20 @@ class LiteImeService : InputMethodService() {
         cancelAnchorWait()
         stopAnchorPoll()
         textAnchorDirty = true
+    }
+
+    private fun scheduleCaretLayout(force: Boolean) {
+        if (hostMutationDepth > 0) return
+        caretLayoutForce = caretLayoutForce || force
+        if (caretLayoutScheduled) return
+        caretLayoutScheduled = true
+        uiHandler.post(caretLayoutRunnable)
+    }
+
+    private fun cancelScheduledCaretLayout() {
+        uiHandler.removeCallbacks(caretLayoutRunnable)
+        caretLayoutScheduled = false
+        caretLayoutForce = false
     }
 
     private fun updateBarVisibilityInner() {
@@ -897,7 +967,8 @@ class LiteImeService : InputMethodService() {
             pageCount = pageCount,
             total = candidates.size,
             expanded = panelExpanded,
-            capsLock = capsLock
+            capsLock = capsLock,
+            showPreedit = !hostProfile.preeditInHost && !(softShown || isInputViewShown)
         )
     }
 
@@ -909,13 +980,23 @@ class LiteImeService : InputMethodService() {
      *  - 无悬浮窗权限：回退框架 candidates view
      */
     private fun renderBar() {
-        val activeNow = raw.isNotEmpty() || candidates.isNotEmpty()
+        val r = raw.toString()
+        // 状态机守卫：候选还没对上当前 raw 时保持上一帧完整候选条，绝不先渲染旧候选/空候选再刷新，
+        // 避免每键出现「旧宽度/旧候选 → 新宽度/新候选」两阶段变化和窗口闪烁。
+        // 只有 raw 为空（取消/上屏/清空）才允许立即进入空闲态。
+        if (r.isNotEmpty() && candidatesRaw != r) return
+        val activeNow = r.isNotEmpty() || candidates.isNotEmpty()
         val wasActive = panelHadContent
         // 组字结束后（上屏 / 取消 / 清空）自动收起扩展面板；空闲时手动展开的面板保持打开
         if (panelExpanded && panelHadContent && !activeNow && !suppressPanelAutoCollapse) collapsePanel()
         panelHadContent = activeNow
         // 这一段组字刚结束（上屏/取消/退格清空）：旧锚点可能还停在上一处光标，标脏并重新向宿主请求
         if (wasActive && !activeNow) invalidateAnchor(true)
+        if (!activeNow) {
+            compositionMaxWidth = 0
+            compositionLeftLocked = null
+            probeBudget = 0
+        }
         val st = buildStripState()
         val soft = softShown || isInputViewShown
         if (soft) {
@@ -934,9 +1015,14 @@ class LiteImeService : InputMethodService() {
                 }
             } else {
                 stopAnchorPoll()
+                uiHandler.removeCallbacks(caretLayoutRunnable)
+                caretLayoutScheduled = false
+                caretWindow?.view?.minActiveWidth = 0f
                 caretWindow?.hide()
                 caretHasPos = false
                 caretUsedAnchor = false
+                caretAnchor = null
+                caretAboveLocked = null
                 val fb = floatingBar
                 if (fb != null) {
                     if (!fb.isShown() && inputActive) fb.show()
@@ -974,6 +1060,7 @@ class LiteImeService : InputMethodService() {
 
     private fun startAnchorPoll() {
         uiHandler.removeCallbacks(anchorPollRunnable)
+        if (!hostProfile.cursorAnchor || hostAnchorAbsentThisInput) return
         uiHandler.postDelayed(anchorPollRunnable, ANCHOR_POLL_MS)
     }
 
@@ -981,7 +1068,7 @@ class LiteImeService : InputMethodService() {
         uiHandler.removeCallbacks(anchorPollRunnable)
     }
 
-    /** 光标/选区/上屏位置变化后调用：旧锚点不再可信。 */
+    /** 光标/选区/上屏位置变化后调用：标记锚点需要刷新，但保留上一有效锚点继续定位。 */
     private fun invalidateAnchor(requestUpdate: Boolean) {
         textAnchorDirty = true
         cancelAnchorWait()
@@ -997,30 +1084,22 @@ class LiteImeService : InputMethodService() {
         candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        // 输入法自己 setComposingText 引起的选区更新：组字区正好覆盖当前 raw，锚点仍可信。
-        // 个别输入框在组字刚建立时会先报一次光标仍在组字区起点的过渡态，这里一并视为自身更新，避免候选窗闪一下。
-        val ownComposing = composing && raw.isNotEmpty() && candidatesStart >= 0 &&
-            candidatesEnd - candidatesStart == raw.length &&
-            newSelStart == newSelEnd && newSelStart in candidatesStart..candidatesEnd
-        if (ownComposing) {
-            if (textAnchorDirty) requestCursorMonitor()
+        // 我们在批量编辑事务内部（setComposingText / commitText / endBatchEdit）触发的同步回调：
+        // 统一等事务结束后的状态机渲染，避免宿主中途回调把旧 raw/旧候选重新显示出来。
+        if (hostMutationDepth > 0) return
+        val changed = newSelStart != oldSelStart || newSelEnd != oldSelEnd ||
+            candidatesStart != candidatesEnd
+        // 组字期间宿主会随 setComposingText / 重绘频繁回调选区，且不同输入框上报的 composing 区间并不一致。
+        // 此时只请求刷新光标锚点，绝不标脏或丢弃上一有效锚点（避免短暂空窗把候选窗丢到屏幕底部）。
+        if (composing && raw.isNotEmpty()) {
+            if (changed || textAnchorDirty) requestCursorMonitor()
             return
         }
-        val changed = newSelStart != oldSelStart || newSelEnd != oldSelEnd ||
-            candidatesStart != candidatesEnd || composing
         if (!changed) return
+        // 空闲态移动光标 / 切换输入框：旧上下文搭配不再可信
+        lastContextKey = null
         invalidateAnchor(true)
-        Log.d(TAG, "selection changed -> anchor dirty sel=$newSelStart..$newSelEnd cmp=$candidatesStart..$candidatesEnd raw=${raw.length}")
-        // 正在组字时若光标被移动/选区变了：先等新锚点，候选窗由 layoutCaretWindow 收起并在锚点到达后重定位
-        if (raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown) {
-            uiHandler.removeCallbacks(anchorRetryRunnable)
-            uiHandler.post {
-                val cw = caretWindow
-                if (cw != null && raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown) {
-                    layoutCaretWindow(cw, force = true)
-                }
-            }
-        }
+        Log.d(TAG, "selection changed -> anchor refresh sel=$newSelStart..$newSelEnd cmp=$candidatesStart..$candidatesEnd raw=${raw.length}")
     }
 
     override fun onUpdateCursorAnchorInfo(cursorAnchorInfo: CursorAnchorInfo?) {
@@ -1032,21 +1111,27 @@ class LiteImeService : InputMethodService() {
         textAnchor = ta
         textAnchorDirty = false
         receivedAnchorThisInput = true
-        anchorFallbackMode = false
+        hostAnchorAbsentThisInput = false
+        val hc = hostCompat
+        if (hc != null) {
+            val np = hc.recordAnchorReceived(hostKey, hostProfile)
+            if (np != hostProfile) {
+                hostProfile = np
+                Log.i(TAG, "host compat anchor received -> key=$hostKey anchor=${np.cursorAnchor} preedit=${np.preeditInHost}")
+            }
+        }
         cancelAnchorWait()
+        if (hostMutationDepth > 0) return
         if (usingOverlay && !softShown && !isInputViewShown && raw.isNotEmpty()) {
             val cw = caretWindow ?: return
-            if (!cw.isShown()) {
-                layoutCaretWindow(cw, force = true)
-                return
-            }
             val needAnchor = wasDirty || !caretUsedAnchor || old == null
             // 和「上次定位用的锚点」比较而不是上一帧锚点：滚动/惯性滚动时每帧只移动几像素，
             // 逐帧比较永远达不到阈值；和定位锚点累计比较才能持续跟随页面。
             val ref = caretAnchor
             val moved = ref != null && anchorMovedSignificantly(ref, ta)
-            if (!caretHasPos || needAnchor || moved) {
-                layoutCaretWindow(cw, force = true)
+            if (!cw.isShown() || !caretHasPos || needAnchor || moved) {
+                // 锚点回调可能一帧内来多次：合并到下一帧只做一次窗口更新
+                scheduleCaretLayout(force = true)
             }
         }
     }
@@ -1153,7 +1238,7 @@ class LiteImeService : InputMethodService() {
         }
     }
 
-    /** 返回 [x, y, usedAnchor(0/1)]。anchor 为 null 时只能使用底部兜底位置。 */
+    /** 返回 [x, y, usedAnchor(0/1), above(0/1)]。anchor 为 null 时只能使用底部兜底位置。 */
     private fun computeCaretGeometry(
         w: Int,
         h: Int,
@@ -1163,7 +1248,7 @@ class LiteImeService : InputMethodService() {
     ): IntArray {
         val insets = screenInsets()
         val margin = dp(8)
-        val gap = dp(8)
+        val gap = dp(10)
         val topLimit = insets.first + dp(6)
         val bottomLimit = screenH - insets.second - dp(6)
         val a = anchor
@@ -1171,24 +1256,31 @@ class LiteImeService : InputMethodService() {
             return intArrayOf(
                 ((screenW - w) / 2).coerceAtLeast(margin),
                 (screenH - insets.second - h - dp(12)).coerceAtLeast(topLimit),
+                0,
                 0
             )
         }
         // 水平：候选框左缘对齐组字起点（留一点内缩），并限制在屏幕安全区内
         var x = (a.anchorX - dp(10)).toInt()
         x = x.coerceIn(margin, max(margin, screenW - w - margin))
-        // 垂直：光标行优先（当前正在输入的那一行），放不下再放行的上方；
-        // 只有宿主没给出行坐标时才退回整个 editorBounds，避免整页编辑框把候选框甩到框顶/框底
+        // 垂直：默认放在光标行下方，放不下才放上方；同一次组字记录上下侧并加滞回，
+        // 滚动/行高微小变化时不会因为几像素反复在上下两侧翻转。
         var y = -1
+        var usedAbove = false
         if (!a.lineTop.isNaN() && !a.lineBottom.isNaN()) {
             val below = a.lineBottom.toInt() + gap
             val above = a.lineTop.toInt() - gap - h
-            y = when {
-                below + h <= bottomLimit -> below
-                above >= topLimit -> above
-                a.lineTop > screenH * 0.45f -> above
-                else -> below
+            val belowFits = below + h <= bottomLimit
+            val aboveFits = above >= topLimit
+            val locked = caretAboveLocked
+            val preferAbove = when {
+                !belowFits && aboveFits -> true
+                belowFits && !aboveFits -> false
+                belowFits && aboveFits -> locked ?: false
+                else -> locked ?: (a.lineTop > screenH * 0.5f)
             }
+            y = if (preferAbove) above else below
+            usedAbove = preferAbove
         }
         if (y < 0) {
             val ed = a.editor
@@ -1196,21 +1288,26 @@ class LiteImeService : InputMethodService() {
                 val below = ed.bottom.toInt() + gap
                 if (below + h <= bottomLimit) {
                     y = below
+                    usedAbove = false
                 } else {
                     val above = ed.top.toInt() - gap - h
-                    if (above >= topLimit) y = above
+                    if (above >= topLimit) {
+                        y = above
+                        usedAbove = true
+                    }
                 }
             }
         }
         if (y < 0) {
             y = (screenH - insets.second - h - dp(12)).coerceAtLeast(topLimit)
+            usedAbove = false
         }
         y = y.coerceIn(topLimit, max(topLimit, bottomLimit - h))
-        return intArrayOf(x, y, 1)
+        return intArrayOf(x, y, 1, if (usedAbove) 1 else 0)
     }
 
     /**
-     * 没有新鲜锚点时短等新锚点（通常 1~2 帧内随 onUpdateCursorAnchorInfo 到达），
+     * 还没有任何锚点时短等新锚点（通常 1~2 帧内随 onUpdateCursorAnchorInfo 到达），
      * 到达即定位；超时才允许底部兜底，避免候选窗先闪到底部再跳回输入区域。
      */
     private fun waitForAnchor() {
@@ -1219,11 +1316,22 @@ class LiteImeService : InputMethodService() {
         val elapsed = now - anchorWaitSince
         if (elapsed >= ANCHOR_WAIT_TIMEOUT_MS) {
             anchorWaitSince = 0L
-            anchorFallbackMode = true
-            Log.i(TAG, "cursor anchor timeout ${elapsed}ms received=$receivedAnchorThisInput -> fallback")
-            val cw = caretWindow
-            if (cw != null && raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown) {
-                layoutCaretWindow(cw, force = true, allowFallback = true)
+            // 宿主确实不报锚点：本次输入后续按键直接走稳定兜底，连续两次输入确认后持久化到兼容档案
+            hostAnchorAbsentThisInput = true
+            val hc = hostCompat
+            if (hc != null) {
+                val np = hc.recordAnchorTimeout(hostKey, hostProfile)
+                if (np != hostProfile) {
+                    hostProfile = np
+                    Log.i(TAG, "host compat anchor timeout -> key=$hostKey anchor=${np.cursorAnchor}")
+                }
+            }
+            Log.i(TAG, "cursor anchor timeout ${elapsed}ms received=$receivedAnchorThisInput -> stable fallback")
+            if (textAnchor == null) {
+                val cw = caretWindow
+                if (cw != null && raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown) {
+                    layoutCaretWindow(cw, force = true, allowFallback = true)
+                }
             }
             return
         }
@@ -1235,42 +1343,53 @@ class LiteImeService : InputMethodService() {
     /**
      * 定位并显示候选窗。
      *  - 一段组字期间左缘锚点锁在组字起点 / 输入框上，不会跟着光标逐字右移；
-     *  - 卡片宽度按当前页候选自适应（参考微软拼音），候选变短时右缘收紧，最长 740dp；
-     *  - 锚点过期或尚未到达时先不画，等新锚点到达再显示；超时才兜底；
-     *  - force=true 时才允许在锚点刚到达或光标行/输入框明显滚动时重新定位；
-     *  - 几何尺寸不变时不会调用 WindowManager。
+     *  - 卡片宽度按候选内容自然宽度紧凑排布，同一次组字内只增不减，不逐键左右伸缩；
+     *  - 宿主没有锚点等待期间绝不隐藏已显示的候选窗；已知不支持锚点的宿主（WPS）直接稳定兜底；
+     *  - 只有尺寸/位置/锚点实际变化或 force=true 时才触发 WindowManager 更新。
      */
     private fun layoutCaretWindow(cw: CaretCandidateWindow, force: Boolean, allowFallback: Boolean = false) {
         if (!usingOverlay || raw.isEmpty()) return
-        val freshAnchor = if (textAnchorDirty) null else textAnchor
-        if (freshAnchor == null && !allowFallback) {
-            if (!anchorFallbackMode) {
-                if (cw.isShown()) {
-                    cw.hide()
-                    caretHasPos = false
-                    caretUsedAnchor = false
-                    caretAnchor = null
-                }
-                waitForAnchor()
-                return
-            }
-            // 宿主本次输入里从未给过锚点：直接兜底，避免每次按键都白等 90ms
+        if (candidatesRaw != raw.toString()) return
+        val anchor = textAnchor
+        val fallbackImmediate = allowFallback || !hostProfile.cursorAnchor || hostAnchorAbsentThisInput
+        if (anchor == null && !fallbackImmediate) {
+            // 关键：这里不再把已显示的候选窗 hide() 掉再等 90ms 重显（旧版闪烁根因）。
+            waitForAnchor()
+            return
         }
-        if (freshAnchor != null) cancelAnchorWait()
+        if (anchor != null) cancelAnchorWait()
         val screen = screenMetrics()
-        val w = cw.desiredWidth(screen.first - dp(12))
+        val maxW = screen.first - dp(12)
+        cw.view.minActiveWidth = compositionMaxWidth.toFloat()
+        val desiredW = cw.desiredWidth(maxW)
+        if (desiredW > compositionMaxWidth) compositionMaxWidth = desiredW
+        cw.view.minActiveWidth = compositionMaxWidth.toFloat()
+        val w = compositionMaxWidth.coerceAtLeast(1)
         val h = cw.desiredHeight()
         if (w <= 0 || h <= 0) return
-        if (caretHasPos && cw.isShown() && !force && freshAnchor != null && caretUsedAnchor) {
-            // 已经在本次组字里按有效锚点定位过：只有尺寸变化（一般不会）才更新，位置保持不动
-            if (caretW == w && caretH == h) return
-        }
-        val geo = computeCaretGeometry(w, h, screen.first, screen.second, freshAnchor)
-        val x = geo[0]
+        val geo = computeCaretGeometry(w, h, screen.first, screen.second, anchor)
+        var x = geo[0]
         val y = geo[1]
         val usedAnchor = geo[2] == 1
+        val above = geo[3] == 1
+        if (anchor == null) {
+            // 兜底态锁定左缘：同一段组字里宽度增长只向右延伸，不再因为重新居中而左右乱跳
+            val margin = dp(8)
+            val maxX = max(margin, screen.first - w - margin)
+            val locked = compositionLeftLocked
+            x = if (locked != null) locked.coerceIn(margin, maxX) else {
+                val init = x.coerceIn(margin, maxX)
+                compositionLeftLocked = init
+                init
+            }
+        }
         if (caretHasPos && !force && caretUsedAnchor && !usedAnchor) return
-        if (caretHasPos && cw.isShown() && caretX == x && caretY == y && caretW == w && caretH == h) return
+        if (caretHasPos && cw.isShown() && caretX == x && caretY == y && caretW == w && caretH == h) {
+            caretUsedAnchor = usedAnchor
+            caretAnchor = if (usedAnchor) anchor else null
+            caretAboveLocked = if (usedAnchor) above else null
+            return
+        }
         val ok = if (cw.isShown()) {
             cw.moveTo(x, y, w, h)
             true
@@ -1280,13 +1399,14 @@ class LiteImeService : InputMethodService() {
         if (ok) {
             caretHasPos = true
             caretUsedAnchor = usedAnchor
-            caretAnchor = if (usedAnchor) freshAnchor else null
+            caretAnchor = if (usedAnchor) anchor else null
+            caretAboveLocked = if (usedAnchor) above else null
             caretX = x
             caretY = y
             caretW = w
             caretH = h
             startAnchorPoll()
-            Log.d(TAG, "caret layout x=$x y=$y w=$w h=$h anchor=$usedAnchor force=$force raw=${raw.length}")
+            Log.d(TAG, "caret layout x=$x y=$y w=$w h=$h anchor=$usedAnchor above=$above force=$force raw=${raw.length}")
         } else {
             stopAnchorPoll()
             overlayFailed = true
@@ -1417,6 +1537,47 @@ class LiteImeService : InputMethodService() {
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        val info = attribute ?: currentInputEditorInfo
+        val pkg = info?.packageName
+        val itype = info?.inputType ?: 0
+        val newKey = hostCompat?.keyOf(pkg, itype) ?: "$pkg|$itype"
+        val sameHost = inputActive && newKey == hostKey
+        if (sameHost) {
+            // 同一输入框 restart（部分宿主每次提交/重绘都会触发）：保留候选窗、锚点与宿主兼容档案，
+            // 只清掉已经失效的组字草稿；绝不在这里 hide/remove/re-add 悬浮窗，避免输入时反复闪烁。
+            collapsePanel()
+            val hadComposition = raw.isNotEmpty() || candidates.isNotEmpty()
+            if (hadComposition) {
+                raw.setLength(0)
+                composing = false
+                candidates = emptyList()
+                candidatesRaw = ""
+                page = 0
+                candidateGen++
+                resetSession()
+                shiftDownAlone = false
+                compositionMaxWidth = 0
+                compositionLeftLocked = null
+                probeBudget = 0
+                caretHasPos = false
+                caretUsedAnchor = false
+                caretAnchor = null
+                caretAboveLocked = null
+                cancelAnchorWait()
+                stopAnchorPoll()
+                cancelScheduledCaretLayout()
+                caretWindow?.view?.minActiveWidth = 0f
+                renderBar()
+            }
+            lastContextKey = null
+            keyboardLayer = LAYER_LETTERS
+            shiftOn = false
+            capsLock = false
+            refreshSoftKeyboard()
+            requestCursorMonitor()
+            Log.i(TAG, "onStartInput same-host restarting=$restarting pkg=$pkg type=0x${itype.toString(16)} hadComp=$hadComposition")
+            return
+        }
         collapsePanel()
         inputActive = true
         keyboardLayer = LAYER_LETTERS
@@ -1425,16 +1586,25 @@ class LiteImeService : InputMethodService() {
         textAnchor = null
         textAnchorDirty = true
         receivedAnchorThisInput = false
-        anchorFallbackMode = false
+        hostAnchorAbsentThisInput = false
+        caretAnchor = null
+        caretAboveLocked = null
         cancelAnchorWait()
+        cancelScheduledCaretLayout()
         cursorMonitorRequested = false
+        hostKey = newKey
+        hostInputType = itype
+        hostProfile = hostCompat?.resolve(pkg, itype) ?: HostCompat.Profile()
+        compositionMaxWidth = 0
+        compositionLeftLocked = null
+        probeBudget = 0
         clearState()
         openDoubleQuote = true
         openSingleQuote = true
         refreshSoftKeyboard()
         updateBarVisibility()
         requestCursorMonitor()
-        Log.i(TAG, "onStartInput inst=$inst pkg=${attribute?.packageName} restarting=$restarting hw=${isHardwareKeyboardActive()}")
+        Log.i(TAG, "onStartInput inst=$inst pkg=$pkg type=0x${itype.toString(16)} restarting=$restarting hw=${isHardwareKeyboardActive()} hostKey=$hostKey preeditInHost=${hostProfile.preeditInHost} anchor=${hostProfile.cursorAnchor} known=${hostProfile.known}")
     }
 
     override fun onFinishInput() {
@@ -1451,9 +1621,14 @@ class LiteImeService : InputMethodService() {
         textAnchor = null
         textAnchorDirty = true
         receivedAnchorThisInput = false
-        anchorFallbackMode = false
+        hostAnchorAbsentThisInput = false
+        caretAnchor = null
+        caretAboveLocked = null
         cancelAnchorWait()
+        cancelScheduledCaretLayout()
         cursorMonitorRequested = false
+        compositionMaxWidth = 0
+        compositionLeftLocked = null
         clearState()
         usingOverlay = false
         hideAllOverlays()
@@ -1478,8 +1653,11 @@ class LiteImeService : InputMethodService() {
         textAnchor = null
         textAnchorDirty = true
         receivedAnchorThisInput = false
-        anchorFallbackMode = false
+        hostAnchorAbsentThisInput = false
+        caretAnchor = null
+        caretAboveLocked = null
         cancelAnchorWait()
+        cancelScheduledCaretLayout()
         caretHasPos = false
         caretUsedAnchor = false
         refreshSoftKeyboard()
@@ -1513,16 +1691,22 @@ class LiteImeService : InputMethodService() {
         super.onConfigurationChanged(newConfig)
         collapsePanel()
         floatingBar?.resetPosition()
-        caretWindow?.hide()
+        cancelScheduledCaretLayout()
+        caretWindow?.release()
         stopAnchorPoll()
         caretHasPos = false
         caretUsedAnchor = false
         textAnchor = null
         textAnchorDirty = true
         receivedAnchorThisInput = false
-        anchorFallbackMode = false
+        hostAnchorAbsentThisInput = false
+        caretAnchor = null
+        caretAboveLocked = null
         cancelAnchorWait()
         cursorMonitorRequested = false
+        compositionMaxWidth = 0
+        compositionLeftLocked = null
+        caretWindow?.view?.minActiveWidth = 0f
         // 深色/浅色切换或旋转后重新套用主题
         applyAppearance()
         refreshSoftKeyboard()
@@ -1544,11 +1728,18 @@ class LiteImeService : InputMethodService() {
         lastContextKey = null
         resetSession()
         shiftDownAlone = false
+        compositionMaxWidth = 0
+        compositionLeftLocked = null
+        probeBudget = 0
         caretHasPos = false
         caretUsedAnchor = false
+        caretAnchor = null
+        caretAboveLocked = null
         textAnchorDirty = true
         cancelAnchorWait()
         stopAnchorPoll()
+        cancelScheduledCaretLayout()
+        caretWindow?.view?.minActiveWidth = 0f
         renderBar()
     }
 
@@ -1558,14 +1749,90 @@ class LiteImeService : InputMethodService() {
         sessionSteps = 0
     }
 
+    /**
+     * 所有 InputConnection 写操作统一走批量编辑事务：
+     * beginBatchEdit → 写入 → endBatchEdit。事务期间宿主同步回调的 onUpdateSelection /
+     * onUpdateCursorAnchorInfo 只记录锚点，不触发渲染/隐藏/重排，由调用方在事务后一次性收敛状态。
+     */
+    private fun <T> hostBatch(block: () -> T): T {
+        val ic = currentInputConnection
+        val primary = hostMutationDepth == 0
+        if (primary && ic != null) {
+            try {
+                ic.beginBatchEdit()
+            } catch (_: Throwable) {
+            }
+        }
+        hostMutationDepth++
+        try {
+            return block()
+        } finally {
+            if (primary && ic != null) {
+                try {
+                    ic.endBatchEdit()
+                } catch (_: Throwable) {
+                }
+            }
+            hostMutationDepth--
+        }
+    }
+
     private fun setComposingText(text: String) {
-        currentInputConnection?.setComposingText(text, 1)
+        val ic = currentInputConnection ?: return
+        var ok = false
+        hostBatch {
+            try {
+                ok = ic.setComposingText(text, 1)
+            } catch (_: Throwable) {
+            }
+        }
+        probeComposingHost(text, ok)
+        if (!ok && hostProfile.preeditInHost && !hostProfile.known) {
+            hostProfile = hostProfile.copy(preeditInHost = false)
+            Log.i(TAG, "host rejects setComposingText -> enable preedit capsule key=$hostKey")
+        }
+    }
+
+    /** 仅在新组字前两次按键探测宿主是否真的接收/显示 composing text，避免每键额外 binder 查询。 */
+    private fun probeComposingHost(text: String, returned: Boolean) {
+        val hc = hostCompat ?: return
+        if (hostProfile.known || probeBudget <= 0 || text.isEmpty()) return
+        probeBudget--
+        val before = try {
+            currentInputConnection?.getTextBeforeCursor(text.length, 0)?.toString()
+        } catch (_: Throwable) {
+            null
+        }
+        val np = hc.recordComposingProbe(
+            hostKey, hostProfile, returned, before, text, HostCompat.isPassword(hostInputType)
+        )
+        if (np != hostProfile) {
+            hostProfile = np
+            probeBudget = 0
+            Log.i(TAG, "host compat probe -> key=$hostKey preeditInHost=${np.preeditInHost} seen=$before returned=$returned")
+        }
     }
 
     private fun clearComposingText() {
         val ic = currentInputConnection ?: return
-        ic.setComposingText("", 1)
-        ic.finishComposingText()
+        hostBatch {
+            try {
+                ic.setComposingText("", 1)
+                ic.finishComposingText()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun commitTextToHost(text: String) {
+        if (text.isEmpty()) return
+        val ic = currentInputConnection ?: return
+        hostBatch {
+            try {
+                ic.commitText(text, 1)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     /**
@@ -1623,8 +1890,14 @@ class LiteImeService : InputMethodService() {
         raw.setLength(0)
         raw.append(letter)
         composing = true
+        compositionMaxWidth = 0
+        compositionLeftLocked = null
+        probeBudget = 2
+        caretAboveLocked = null
         resetSession()
         sessionInput = raw.toString()
+        // 不再先用旧/空候选渲染一遍：先同步告诉宿主新的 composing text，等后台候选结果回来
+        // 一次性渲染「拼音胶囊 + 候选 + 宽度/位置」，状态机只产生一帧完整画面。
         setComposingText(raw.toString())
         recompute()
     }
@@ -1633,6 +1906,7 @@ class LiteImeService : InputMethodService() {
         if (raw.length >= MAX_RAW) return
         raw.append(letter)
         if (sessionSteps == 0) sessionInput = raw.toString()
+        // 保持上一帧完整候选条可见，直到新候选算好一次性替换；绝不先 renderBar 旧/空候选造成闪烁
         setComposingText(raw.toString())
         recompute()
     }
@@ -1647,9 +1921,17 @@ class LiteImeService : InputMethodService() {
             candidatesRaw = ""
             candidateGen++
             page = 0
+            compositionMaxWidth = 0
+            compositionLeftLocked = null
+            probeBudget = 0
             caretHasPos = false
             caretUsedAnchor = false
+            caretAnchor = null
+            caretAboveLocked = null
+            lastContextKey = null
             resetSession()
+            cancelScheduledCaretLayout()
+            caretWindow?.view?.minActiveWidth = 0f
             renderBar()
         } else {
             if (sessionSteps == 0) sessionInput = raw.toString()
@@ -1663,10 +1945,16 @@ class LiteImeService : InputMethodService() {
         clearState()
     }
 
+    /** 回车/符号等：原样上屏当前拼音串并结束组字；先隐藏候选条清状态，再提交宿主。 */
     private fun commitRawText() {
         val r = raw.toString()
-        if (r.isNotEmpty()) currentInputConnection?.commitText(r, 1)
+        if (r.isEmpty()) {
+            clearState()
+            return
+        }
         clearState()
+        commitTextToHost(r)
+        lastContextKey = null
     }
 
     /** 组字中遇到需要「先上屏首选、再处理当前按键」的场景：保证组字状态彻底结束。 */
@@ -1678,29 +1966,67 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun selectCandidate(index: Int) {
+        val t0 = SystemClock.uptimeMillis()
         ensureFreshSync()
         val list = candidates
         if (index !in list.indices) return
         val ic = currentInputConnection ?: return
         val c = list[index]
         val priorRaw = raw.toString()
-
-        ic.commitText(c.text, 1)
-        learnCommit(c, index, priorRaw)
-
         val consume = c.consume.coerceIn(0, raw.length)
-        raw.delete(0, consume)
-        if (raw.isEmpty()) {
+        val remaining = priorRaw.substring(consume)
+
+        if (remaining.isEmpty()) {
+            // 1) 先把内部状态与 UI 收成空闲态并立即隐藏候选窗：
+            //    宿主随后同步回调 onUpdateSelection/onUpdateCursorAnchorInfo 时看到的是空 raw，不会把旧候选重新画出来。
+            raw.setLength(0)
             composing = false
             candidates = emptyList()
             candidatesRaw = ""
             candidateGen++
             page = 0
-            finishSession()
+            compositionMaxWidth = 0
+            compositionLeftLocked = null
+            probeBudget = 0
+            caretHasPos = false
+            caretUsedAnchor = false
+            caretAnchor = null
+            caretAboveLocked = null
+            cancelScheduledCaretLayout()
+            caretWindow?.view?.minActiveWidth = 0f
             renderBar()
+            // 2) 单个批量事务提交整词；整个事务期间宿主回调被守卫忽略
+            hostBatch {
+                try {
+                    ic.commitText(c.text, 1)
+                } catch (_: Throwable) {
+                }
+            }
+            val hideMs = SystemClock.uptimeMillis() - t0
+            // 3) 学习只更新内存计数并调度后台防抖落盘，不在主线程同步重写文件
+            learnCommit(c, index, priorRaw)
+            finishSession()
+            Log.d(TAG, "commit '${c.text}' hide=${hideMs}ms raw=0 batch=1")
         } else {
-            setComposingText(raw.toString())
+            // 部分消耗（例如长句先选短前缀）：提交已选文字 + 设置剩余拼音在同一个宿主事务里完成；
+            // 旧候选条保持可见，后台算出剩余 raw 的新候选后一次性替换，无中间空帧/闪烁。
+            raw.setLength(0)
+            raw.append(remaining)
+            var ok = false
+            hostBatch {
+                try {
+                    ic.commitText(c.text, 1)
+                    ok = ic.setComposingText(remaining, 1)
+                } catch (_: Throwable) {
+                }
+            }
+            if (!ok && hostProfile.preeditInHost && !hostProfile.known) {
+                hostProfile = hostProfile.copy(preeditInHost = false)
+            }
             recompute()
+            val uiMs = SystemClock.uptimeMillis() - t0
+            learnCommit(c, index, priorRaw)
+            Log.d(TAG, "commit '${c.text}' ui=${uiMs}ms raw=${raw.length} partial=1 batch=1")
         }
     }
 
@@ -1716,8 +2042,10 @@ class LiteImeService : InputMethodService() {
         if (c.key.isNotEmpty() && cps <= 16) {
             ud.addOrIncrement(c.text, c.key)
         }
-        // 首选记忆：不是第一候选但用户主动选了，记住它
-        if (indexInList > 0 && c.consume >= priorRaw.length) {
+        // 首选记忆只做保守学习：至少 2 个字、覆盖完整拼音且原输入不短于 4 字母（≥2 音节）才记住。
+        // 单字/单字母/短前缀不再写首选，避免旧版本那种「选过一次单字就永远锁死第一候选」的乱联想。
+        if (indexInList > 0 && c.consume >= priorRaw.length &&
+            priorRaw.length >= 4 && cps in 2..16) {
             ud.setPreferred(priorRaw, c.text)
         }
         // 本地上下文搭配：记录「上一个词 → 当前词」，供下一次打同音词时温和提权
@@ -1843,7 +2171,7 @@ class LiteImeService : InputMethodService() {
 
     private fun commitPlain(text: String) {
         if (text.isNotEmpty()) {
-            currentInputConnection?.commitText(text, 1)
+            commitTextToHost(text)
             lastContextKey = null
         }
     }
@@ -1986,7 +2314,7 @@ class LiteImeService : InputMethodService() {
                     if (!text.isNullOrEmpty()) {
                         collapsePanel()
                         commitFirstAndFlush()
-                        currentInputConnection?.commitText(text, 1)
+                        commitTextToHost(text)
                         lastContextKey = null
                         recordClipboardText(text)
                         Log.i(TAG, "ctrl+v paste len=${text.length}")
@@ -2132,7 +2460,7 @@ class LiteImeService : InputMethodService() {
                 val punct = chinesePunctuation(keyCode, shiftPressed)
                 if (punct != null) {
                     commitFirstAndFlush()
-                    currentInputConnection?.commitText(punct, 1)
+                    commitTextToHost(punct)
                     lastContextKey = null
                     return true
                 }

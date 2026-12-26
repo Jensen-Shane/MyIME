@@ -86,6 +86,9 @@ class ExtDict {
     }
 
     fun keyCount(): Int = snap.sortedKeys.size
+
+    /** 全部扩展词完整拼音 key（升序快照），供混合拼音前缀匹配使用。 */
+    fun allKeys(): List<String> = snap.sortedKeys
 }
 
 /**

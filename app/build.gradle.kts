@@ -10,8 +10,8 @@ android {
         applicationId = "com.liteime.input"
         minSdk = 36
         targetSdk = 36
-        versionCode = 16
-        versionName = "0.9.6"
+        versionCode = 19
+        versionName = "0.9.9"
     }
 
     compileOptions {
@@ -24,4 +24,8 @@ android {
         aidl = false
         shaders = false
     }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
 }

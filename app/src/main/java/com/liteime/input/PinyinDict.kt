@@ -130,6 +130,17 @@ class PinyinDict(data: ByteArray) {
         return -1
     }
 
+    /**
+     * 查询 key 在词典中的存在状态：0=没有以该前缀开头的 key，1=有更长 key 以它开头，2=存在完全相同的 key。
+     * 供混合拼音（全拼 + 声母简拼）前缀搜索剪枝使用，不分配 entry。
+     */
+    fun keyState(key: String): Int {
+        val bytes = key.toByteArray(Charsets.US_ASCII)
+        val k = lowerBoundKey(bytes)
+        if (k >= keyCount || !keyStartsWith(k, bytes)) return 0
+        return if (keyLength(k) == bytes.size) 2 else 1
+    }
+
     fun entryStartOfKey(k: Int): Int = readInt(keyStartPos + k * 4)
 
     fun entryEndOfKey(k: Int): Int = readInt(keyStartPos + (k + 1) * 4)

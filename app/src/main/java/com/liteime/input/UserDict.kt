@@ -1,12 +1,18 @@
 package com.liteime.input
 
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * 本地用户词库：自动调频计数、简拼/整句的首选记忆、自造词。
  * 存在 filesDir/user_dict.tsv，纯本地、体积很小。
  *
  * 用 key -> (word -> UWord) 的嵌套表，count() 不再拼接字符串，供候选引擎高频只读查询。
+ *
+ * 写盘采用「内存立即更新 + 后台合并防抖落盘」：上屏时只做内存修改并返回，
+ * 不会因为同步重写文件拖慢候选窗收起；需要立即持久化时（导出备份/设置页修改/服务销毁）调用 [flush]。
  */
 class UserDict(private val file: File) {
 
@@ -15,6 +21,13 @@ class UserDict(private val file: File) {
     private val byKey = HashMap<String, LinkedHashMap<String, UWord>>()
     private val preferredMap = HashMap<String, String>()
 
+    private val ioExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "LiteUserDictIO").apply { isDaemon = true }
+    }
+    private var saveScheduled = false
+    private var scheduledFuture: ScheduledFuture<*>? = null
+    private var lastSavedVersion = 0L
+
     /** 每次内容变化 +1；候选缓存用它判断是否过期。 */
     @Volatile
     var version: Long = 0L
@@ -22,6 +35,7 @@ class UserDict(private val file: File) {
 
     @Synchronized
     fun load() {
+        cancelScheduledSaveLocked()
         byKey.clear()
         preferredMap.clear()
         if (file.exists()) {
@@ -39,6 +53,7 @@ class UserDict(private val file: File) {
             }
         }
         version++
+        lastSavedVersion = version
     }
 
     private fun put(word: String, key: String, count: Int) {
@@ -58,6 +73,10 @@ class UserDict(private val file: File) {
         if (m.isEmpty()) return emptyList()
         return ArrayList(m.values)
     }
+
+    /** 所有用户词完整拼音 key 快照，供混合拼音前缀匹配构建额外 key 索引。 */
+    @Synchronized
+    fun allKeys(): List<String> = ArrayList(byKey.keys)
 
     /** 所有完整拼音 key 以 prefix 开头的用户词（单字母联想时一次取出，避免逐 key 加锁查询）。 */
     @Synchronized
@@ -88,7 +107,7 @@ class UserDict(private val file: File) {
         }
         if (touched) {
             version++
-            save()
+            scheduleSaveLocked()
         }
     }
 
@@ -99,7 +118,7 @@ class UserDict(private val file: File) {
         if (preferredMap.size > 20000 && !preferredMap.containsKey(raw)) return
         preferredMap[raw] = word
         version++
-        save()
+        scheduleSaveLocked()
     }
 
     @Synchronized
@@ -134,7 +153,7 @@ class UserDict(private val file: File) {
         if (m.remove(word) == null) return false
         if (m.isEmpty()) byKey.remove(key)
         version++
-        save()
+        scheduleSaveLocked()
         return true
     }
 
@@ -142,7 +161,7 @@ class UserDict(private val file: File) {
     fun removePreferred(raw: String): Boolean {
         if (preferredMap.remove(raw) == null) return false
         version++
-        save()
+        scheduleSaveLocked()
         return true
     }
 
@@ -151,7 +170,7 @@ class UserDict(private val file: File) {
         if (byKey.isEmpty()) return
         byKey.clear()
         version++
-        save()
+        scheduleSaveLocked()
     }
 
     @Synchronized
@@ -159,7 +178,7 @@ class UserDict(private val file: File) {
         if (preferredMap.isEmpty()) return
         preferredMap.clear()
         version++
-        save()
+        scheduleSaveLocked()
     }
 
     @Synchronized
@@ -168,10 +187,46 @@ class UserDict(private val file: File) {
         byKey.clear()
         preferredMap.clear()
         version++
-        save()
+        scheduleSaveLocked()
     }
 
+    /** 立即把尚未落盘的改动同步写入磁盘（导出备份、设置页增删、服务销毁前调用），并取消待执行的防抖任务。 */
     @Synchronized
+    fun flush() {
+        cancelScheduledSaveLocked()
+        if (lastSavedVersion == version) return
+        save()
+        lastSavedVersion = version
+    }
+
+    private fun cancelScheduledSaveLocked() {
+        scheduledFuture?.cancel(false)
+        scheduledFuture = null
+        saveScheduled = false
+    }
+
+    private fun scheduleSaveLocked() {
+        if (saveScheduled) return
+        saveScheduled = true
+        try {
+            scheduledFuture = ioExecutor.schedule({
+                synchronized(this) {
+                    saveScheduled = false
+                    scheduledFuture = null
+                    if (lastSavedVersion != version) {
+                        save()
+                        lastSavedVersion = version
+                    }
+                }
+            }, SAVE_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            // 调度器不可用时退化为同步写，保证数据不丢
+            saveScheduled = false
+            save()
+            lastSavedVersion = version
+        }
+    }
+
     private fun save() {
         try {
             val tmp = File(file.parentFile, file.name + ".tmp")
@@ -191,5 +246,9 @@ class UserDict(private val file: File) {
             }
         } catch (_: Throwable) {
         }
+    }
+
+    private companion object {
+        const val SAVE_DEBOUNCE_MS = 160L
     }
 }

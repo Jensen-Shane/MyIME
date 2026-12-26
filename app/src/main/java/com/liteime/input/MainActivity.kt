@@ -532,7 +532,13 @@ class MainActivity : Activity() {
 
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val title = textView("轻输入", 30f, cText, true)
-        val sub = textView("本地离线拼音输入法 · 大屏优化版 0.9.6", 13.5f, cSub)
+        val appVersion = try {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.9.8"
+        } catch (_: Throwable) {
+            "0.9.8"
+        }
+        val sub = textView("本地离线拼音输入法 · 大屏优化版 $appVersion", 13.5f, cSub)
         col.addView(title)
         col.addView(sub, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(2) })
         row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(16) })
@@ -1167,7 +1173,7 @@ class MainActivity : Activity() {
         val tips = listOf(
             "空闲时默认是右下角小标签（可在「悬浮小标签」里换位置、调不透明度，或按住左侧六点拖动，松手自动记住）；开始打字后，候选条会单独出现在输入框附近。",
             "每页固定 7 个候选：数字 1–7 选词、←/→ 翻页，8/9 留空不选；右侧可翻页、收藏首选、展开面板。",
-            "候选在后台线程计算并带缓存，快速连打只渲染最后一次结果；悬浮候选条按当前页候选收紧宽度（参考微软拼音，最长 740dp），不留大片空白。",
+            "候选在后台线程计算并带缓存，快速连打只渲染最后一次结果；候选条参考微软拼音：短输入紧凑，长句给出「完整整句 + 短前缀/常用词」并按内容略加宽，不缩字号也不省略长词。",
             "大写锁定：外接键盘按 Caps Lock；软键盘双击或长按 Shift 锁定，标签会显示「A 大写」。",
             "点候选条右侧 ⌄ 打开扩展栏：常用 / 常用语 / 剪贴板 / 符号 / 表情；常用语与剪贴板点选后上屏并收起，符号和表情可连续点选。",
             "模糊音、扩展词库、常用语都在本页设置；扩展词库可导入示例交通工程词包，也可以从文件导入自己的小词包。",
@@ -1764,6 +1770,9 @@ class MainActivity : Activity() {
     }
 
     private fun afterUserDictChanged() {
+        // 设置页的增删改立即落盘，再让输入法服务从磁盘重载，避免两处实例的防抖写盘互相覆盖
+        userDict.flush()
+        contextModel.flush()
         refreshUserDictCard()
         LiteImeService.active?.onUserDictChanged()
     }
@@ -1774,6 +1783,8 @@ class MainActivity : Activity() {
             .setMessage("将清空所有自造词、调频记录、首选记忆和上下文搭配；常用语、扩展词库和各项设置不受影响。是否继续？")
             .setNegativeButton("取消", null)
             .setPositiveButton("清空") { _, _ ->
+                // 先落盘并停掉服务端防抖写盘，避免旧数据在清空后回写
+                LiteImeService.active?.flushLearningData()
                 userDict.clearAll()
                 contextModel.clear()
                 afterUserDictChanged()
@@ -1784,6 +1795,8 @@ class MainActivity : Activity() {
     }
 
     private fun showUserDictDialog() {
+        // 先让输入法服务把最近 160ms 防抖中的学习记录落盘，再重载，避免漏掉刚打的词
+        LiteImeService.active?.flushLearningData()
         userDict.load()
         contextModel.load()
         refreshUserDictCard()
@@ -1993,6 +2006,8 @@ class MainActivity : Activity() {
 
     private fun finishExportBackup(uri: Uri) {
         try {
+            // 导出前把输入法服务内存里尚未落盘的学习记录写入文件
+            LiteImeService.active?.flushLearningData()
             val json = BackupManager.create(prefs, filesDir)
             val bytes = json.toByteArray(Charsets.UTF_8)
             if (bytes.size > BackupManager.MAX_BYTES) throw IllegalStateException("备份内容超过 3 MB")
@@ -2037,6 +2052,7 @@ class MainActivity : Activity() {
     }
 
     private fun applyBackup(text: String) {
+        LiteImeService.active?.flushLearningData()
         if (!BackupManager.restore(prefs, filesDir, text)) {
             Toast.makeText(this, "恢复失败：备份文件无法解析", Toast.LENGTH_LONG).show()
             return

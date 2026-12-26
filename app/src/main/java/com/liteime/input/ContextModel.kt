@@ -1,16 +1,28 @@
 package com.liteime.input
 
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * 本地上下文搭配模型（轻量 bigram）：
  *  - 记录「上一个词（尾 2 字）→ 下一个候选词」的出现次数；
  *  - 打字时只对当前页候选列表做一次小幅加分排序，不训练大模型、不联网；
  *  - 文件 filesDir/context.tsv，最多 [MAX_PAIRS] 条，满了淘汰最低频的一条。
+ *
+ * 写盘同样使用内存立即更新 + 后台合并防抖落盘，避免上屏路径被同步文件 I/O 阻塞。
  */
 class ContextModel(private val file: File) {
 
     private val map = HashMap<String, HashMap<String, Int>>()
+
+    private val ioExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "LiteContextIO").apply { isDaemon = true }
+    }
+    private var saveScheduled = false
+    private var scheduledFuture: ScheduledFuture<*>? = null
+    private var lastSavedVersion = 0L
 
     /** 内容变化 +1；候选缓存和备份用它判断是否过期。 */
     @Volatile
@@ -19,6 +31,7 @@ class ContextModel(private val file: File) {
 
     @Synchronized
     fun load() {
+        cancelScheduledSaveLocked()
         map.clear()
         if (file.exists()) {
             try {
@@ -37,6 +50,7 @@ class ContextModel(private val file: File) {
             }
         }
         version++
+        lastSavedVersion = version
     }
 
     /** 某个前词对应的后续词次数表（拷贝，调用方可放心遍历）。 */
@@ -75,7 +89,7 @@ class ContextModel(private val file: File) {
         if (nm[next] == nc) return
         nm[next] = nc
         version++
-        save()
+        scheduleSaveLocked()
     }
 
     @Synchronized
@@ -84,7 +98,7 @@ class ContextModel(private val file: File) {
         if (nm.remove(next) == null) return false
         if (nm.isEmpty()) map.remove(prev)
         version++
-        save()
+        scheduleSaveLocked()
         return true
     }
 
@@ -107,7 +121,43 @@ class ContextModel(private val file: File) {
         if (map.isEmpty() && !file.exists()) return
         map.clear()
         version++
+        scheduleSaveLocked()
+    }
+
+    /** 立即把尚未落盘的改动同步写入磁盘（导出备份/设置页修改/服务销毁前调用）。 */
+    @Synchronized
+    fun flush() {
+        cancelScheduledSaveLocked()
+        if (lastSavedVersion == version) return
         save()
+        lastSavedVersion = version
+    }
+
+    private fun cancelScheduledSaveLocked() {
+        scheduledFuture?.cancel(false)
+        scheduledFuture = null
+        saveScheduled = false
+    }
+
+    private fun scheduleSaveLocked() {
+        if (saveScheduled) return
+        saveScheduled = true
+        try {
+            scheduledFuture = ioExecutor.schedule({
+                synchronized(this) {
+                    saveScheduled = false
+                    scheduledFuture = null
+                    if (lastSavedVersion != version) {
+                        save()
+                        lastSavedVersion = version
+                    }
+                }
+            }, SAVE_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            saveScheduled = false
+            save()
+            lastSavedVersion = version
+        }
     }
 
     data class PairRow(val prev: String, val next: String, val count: Int)
@@ -142,6 +192,7 @@ class ContextModel(private val file: File) {
         const val MAX_PAIRS = 1500
         private const val MAX_PREV_CPS = 2
         private const val MAX_NEXT_CPS = 16
+        private const val SAVE_DEBOUNCE_MS = 160L
 
         fun isCjk(cp: Int): Boolean = cp in 0x4E00..0x9FFF
 

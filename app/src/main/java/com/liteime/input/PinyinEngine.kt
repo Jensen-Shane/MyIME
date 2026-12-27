@@ -73,11 +73,61 @@ class PinyinEngine(
     )
 
     private val syllables: Set<String> = dict.syllables
-    private val syllablesByInitial: Map<Char, List<String>> =
-        syllables.groupBy { it[0] }.mapValues { it.value.sorted() }
+    private val syllablesByInitial: Array<List<String>?> = arrayOfNulls<List<String>>(26).also { arr ->
+        for ((initial, list) in syllables.groupBy { it[0] }) {
+            if (initial in 'a'..'z') arr[initial - 'a'] = list.sorted()
+        }
+    }
     private val syllablePrefixes: HashSet<String> = HashSet<String>(512).apply {
         for (s in syllables) {
             for (len in 1 until s.length) add(s.substring(0, len))
+        }
+    }
+
+    /** 整数字典的合法音节表：按 raw 下标直接判断 raw[start, end) 是否为完整音节，热路径不再 substring。 */
+    private val syllableTable = IntArray(SYLLABLE_TABLE_SIZE)
+
+    init {
+        for (s in syllables) {
+            val code = packAsciiLower(s, 0, s.length)
+            if (code == 0) continue
+            var slot = syllableHash(code) and (SYLLABLE_TABLE_SIZE - 1)
+            while (syllableTable[slot] != 0) slot = (slot + 1) and (SYLLABLE_TABLE_SIZE - 1)
+            syllableTable[slot] = code
+        }
+    }
+
+    private fun packAsciiLower(s: CharSequence, start: Int, end: Int): Int {
+        var code = 0
+        var i = start
+        while (i < end) {
+            val c = s[i]
+            if (c < 'a' || c > 'z') return 0
+            code = (code shl 5) or (c.code - 96)
+            i++
+        }
+        return code
+    }
+
+    private fun syllableHash(code: Int): Int {
+        var x = code
+        x = x xor (x ushr 16)
+        x *= 0x7feb352d
+        x = x xor (x ushr 15)
+        return x and 0x7fffffff
+    }
+
+    private fun isSyllable(raw: String, start: Int, end: Int): Boolean {
+        val len = end - start
+        if (len !in 1..6) return false
+        val code = packAsciiLower(raw, start, end)
+        if (code == 0) return false
+        var slot = syllableHash(code) and (SYLLABLE_TABLE_SIZE - 1)
+        while (true) {
+            val v = syllableTable[slot]
+            if (v == 0) return false
+            if (v == code) return true
+            slot = (slot + 1) and (SYLLABLE_TABLE_SIZE - 1)
         }
     }
     private val logN: Double = ln(1.0e9)
@@ -743,8 +793,7 @@ class PinyinEngine(
         // 5) 全拼前缀补全（输入的拼音是更长词的开头，含最后一节没打完的情况）
         // 所有输入统一从词典中补足；单字母仍走原来的高频快路径，覆盖 w 开头的全部音节与常用词。
         val singleLetter = n == 1
-        val rawBytes = raw.toByteArray(Charsets.US_ASCII)
-        var kIdx = dict.lowerBoundKey(rawBytes)
+        var kIdx = dict.lowerBoundKey(raw)
         val completionPool = limit
         val completionAddLimit = max(0, limit - out.size)
         val maxKeys = if (singleLetter) Int.MAX_VALUE else 1800
@@ -752,7 +801,7 @@ class PinyinEngine(
         val maxCompletionCps = 8
         val completions = ArrayList<Candidate>(minOf(completionPool, 210))
         var keysScanned = 0
-        while (kIdx < dict.keyCount && dict.keyStartsWith(kIdx, rawBytes) && keysScanned < maxKeys) {
+        while (kIdx < dict.keyCount && dict.keyStartsWith(kIdx, raw) && keysScanned < maxKeys) {
             keysScanned++
             val keyLen = dict.keyLength(kIdx)
             if (keyLen > n) {
@@ -886,6 +935,7 @@ class PinyinEngine(
 
         // 7) 简拼兜底（只有全拼完全没结果、且输入较短时才启用；只取高频短词，减少乱联想）
         if (out.isEmpty() && n <= 6) {
+            val rawBytes = raw.toByteArray(Charsets.US_ASCII)
             val iniList = ArrayList<Candidate>()
             var ik = dict.lowerBoundIni(rawBytes)
             var iniKeysScanned = 0
@@ -983,7 +1033,7 @@ class PinyinEngine(
         while (i < n) {
             var best = 0
             for (len in min(6, n - i) downTo 1) {
-                if (raw.substring(i, i + len) in syllables) {
+                if (isSyllable(raw, i, i + len)) {
                     best = len
                     break
                 }
@@ -1049,53 +1099,55 @@ class PinyinEngine(
         raw: String,
         start: Int,
         extraKeys: List<String>,
-        prefixCache: HashMap<String, Int>,
-        totalBudget: IntArray
+        fullCache: HashMap<String, List<Entry>>,
+        scratch: MixedSearchScratch
     ): ArrayList<MixedEdge> {
         val out = ArrayList<MixedEdge>()
         val n = raw.length
-        if (start >= n || totalBudget[0] <= 0) return out
+        if (start >= n || scratch.budgetRemaining <= 0) return out
 
-        val visited = HashSet<String>()
-        val seenWords = HashSet<String>()
+        scratch.beginEdgeSearch()
         var spent = 0
         val maxTransitions = 900
         // 起点如果能按完整音节开始，就优先全拼；只有起点本身不是任何完整音节（如 zhrmghg 全简拼）
         // 才允许第一个 token 也按声母首字母简拼展开，避免干扰正常输入的「完整音节优先」。
         var startHasFull = false
         for (len in 1..minOf(6, n - start)) {
-            if (raw.substring(start, start + len) in syllables) {
+            if (isSyllable(raw, start, start + len)) {
                 startHasFull = true
                 break
             }
         }
 
-        fun flags(prefix: String): Int {
-            val cached = prefixCache[prefix]
+        // 打包值：低 2 位为 flags（1=存在更长前缀，2=精确 key），高位沿用词典的 [lo,hi) key 区间。
+        // 每次扩展只在父前缀的 key 区间内二分，范围随深度迅速收窄，不再全表二分 30 万 key。
+        fun lookup(prefix: String, parentLo: Int, parentHi: Int): Long {
+            val cached = scratch.prefixCache[prefix]
             if (cached != null) return cached
-            val ms = dict.keyState(prefix)
-            val es = extraKeyState(extraKeys, prefix)
+            val info = if (parentLo < parentHi) dict.prefixInfoInRange(prefix, parentLo, parentHi) else 0L
+            val ms = dict.prefixInfoState(info)
+            val es = if (ms == 2) 0 else extraKeyState(extraKeys, prefix)
             val hasPrefix = ms != 0 || es != 0
             val exact = ms == 2 || es == 2
-            val r = (if (hasPrefix) 1 else 0) or (if (exact) 2 else 0)
-            prefixCache[prefix] = r
-            return r
+            val flags = (if (hasPrefix) 1 else 0) or (if (exact) 2 else 0)
+            val packed = flags.toLong() or (info and -4L)
+            scratch.prefixCache[prefix] = packed
+            return packed
         }
 
-        fun dfs(pos: Int, prefix: String, abbrev: Int, tokenCount: Int) {
-            if (totalBudget[0] <= 0 || spent >= maxTransitions) return
-            if (!visited.add("$pos|$prefix")) return
+        fun dfs(pos: Int, prefix: String, abbrev: Int, tokenCount: Int, node: Long) {
+            if (scratch.budgetRemaining <= 0 || spent >= maxTransitions) return
+            if (!scratch.markVisited(pos, prefix)) return
+            val curLo = dict.prefixInfoLo(node)
+            val curHi = dict.prefixInfoHi(node)
 
-            if (pos > start && abbrev > 0) {
-                val f = flags(prefix)
-                if ((f and 2) != 0) {
-                    val entries = exactEntries(prefix, DP_ENTRY_LIMIT)
-                    for (e in entries) {
-                        val wlen = e.word.codePointCount(0, e.word.length)
-                        if (wlen !in 2..8) continue
-                        if (seenWords.add("$pos|${e.word}")) {
-                            out.add(MixedEdge(pos, e, abbrev, prefix, SHORTHAND_PENALTY * abbrev))
-                        }
+            if (pos > start && abbrev > 0 && (node and 2L) != 0L) {
+                val entries = fullCache.getOrPut(prefix) { exactEntries(prefix, DP_ENTRY_LIMIT) }
+                for (e in entries) {
+                    val wlen = e.word.codePointCount(0, e.word.length)
+                    if (wlen !in 2..8) continue
+                    if (scratch.markWord(pos, e.word)) {
+                        out.add(MixedEdge(pos, e, abbrev, prefix, SHORTHAND_PENALTY * abbrev))
                     }
                 }
             }
@@ -1103,11 +1155,11 @@ class PinyinEngine(
             // 末尾刚打出一个简拼首字母（如 ...renmg 的 g 还在拼 gong）时，允许补全词典中以当前完整拼音前缀
             // 开头的更长词，这样继续打字过程中候选能接上「中华人民共和国」，而不是停在半截。
             if (pos == n && abbrev > 0) {
-                val comps = prefixCompletionEntries(prefix, 10, extraKeys)
+                val comps = prefixCompletionEntries(prefix, 10, extraKeys, scratch)
                 for (e in comps) {
                     val wlen = e.word.codePointCount(0, e.word.length)
                     if (wlen !in 2..8) continue
-                    if (seenWords.add("$pos|${e.word}")) {
+                    if (scratch.markWord(pos, e.word)) {
                         out.add(
                             MixedEdge(
                                 pos, e, abbrev, prefix,
@@ -1127,17 +1179,18 @@ class PinyinEngine(
                 val remLen = n - pos
                 if (remLen in 2..5) {
                     val rem = raw.substring(pos)
-                    val list = syllablesByInitial[rem[0]]
+                    val list = syllablesByInitial[rem[0] - 'a']
                     if (list != null) {
                         for (syl in list) {
                             if (syl.length <= remLen || !syl.startsWith(rem)) continue
                             val ext = prefix + syl
-                            if ((flags(ext) and 1) == 0) continue
-                            val comps = prefixCompletionEntries(ext, 6, extraKeys)
+                            val extNode = lookup(ext, curLo, curHi)
+                            if ((extNode and 1L) == 0L) continue
+                            val comps = prefixCompletionEntries(ext, 6, extraKeys, scratch)
                             for (e in comps) {
                                 val wlen = e.word.codePointCount(0, e.word.length)
                                 if (wlen !in 2..8) continue
-                                if (seenWords.add("$n|${e.word}")) {
+                                if (scratch.markWord(n, e.word)) {
                                     out.add(
                                         MixedEdge(
                                             n, e, abbrev, ext,
@@ -1146,7 +1199,7 @@ class PinyinEngine(
                                     )
                                 }
                             }
-                            if (totalBudget[0] <= 0 || spent >= maxTransitions) return
+                            if (scratch.budgetRemaining <= 0 || spent >= maxTransitions) return
                         }
                     }
                 }
@@ -1159,14 +1212,15 @@ class PinyinEngine(
             for (len in maxLen downTo 1) {
                 val end = pos + len
                 if (end - start > MIXED_MAX_SPAN) continue
+                if (!isSyllable(raw, pos, end)) continue
                 val syl = raw.substring(pos, end)
-                if (syl !in syllables) continue
                 val np = prefix + syl
-                if ((flags(np) and 1) != 0) {
+                val child = lookup(np, curLo, curHi)
+                if ((child and 1L) != 0L) {
                     spent++
-                    totalBudget[0]--
-                    dfs(end, np, abbrev, tokenCount + 1)
-                    if (totalBudget[0] <= 0 || spent >= maxTransitions) return
+                    scratch.budgetRemaining--
+                    dfs(end, np, abbrev, tokenCount + 1, child)
+                    if (scratch.budgetRemaining <= 0 || spent >= maxTransitions) return
                 }
             }
 
@@ -1175,22 +1229,24 @@ class PinyinEngine(
             val allowInitial = tokenCount >= 1 ||
                 (start == 0 && pos == 0 && !startHasFull && n >= 2)
             if (allowInitial) {
-                val list = syllablesByInitial[raw[pos]]
+                val list = syllablesByInitial[raw[pos] - 'a']
                 if (list != null) {
                     for (syl in list) {
                         val np = prefix + syl
-                        if ((flags(np) and 1) != 0) {
+                        val child = lookup(np, curLo, curHi)
+                        if ((child and 1L) != 0L) {
                             spent++
-                            totalBudget[0]--
-                            dfs(pos + 1, np, abbrev + 1, tokenCount + 1)
-                            if (totalBudget[0] <= 0 || spent >= maxTransitions) return
+                            scratch.budgetRemaining--
+                            dfs(pos + 1, np, abbrev + 1, tokenCount + 1, child)
+                            if (scratch.budgetRemaining <= 0 || spent >= maxTransitions) return
                         }
                     }
                 }
             }
         }
 
-        dfs(start, "", 0, 0)
+        // 根节点 low flags=0，高 20 位携带整个词典的 key 区间 [0, keyCount)。
+        dfs(start, "", 0, 0, dict.keyCount.toLong() shl 22)
         return out
     }
 
@@ -1198,27 +1254,50 @@ class PinyinEngine(
     private fun incompleteSyllableSuffixLength(raw: String): Int {
         val n = raw.length
         for (len in min(6, n) downTo 1) {
+            if (isSyllable(raw, n - len, n)) return 0
             val suf = raw.substring(n - len)
-            if (suf in syllables) return 0
             if (suf in syllablePrefixes) return len
         }
         return 0
     }
 
-    /** 混合拼音末尾补全：找出词典/扩展词/用户词中完整拼音 key 以 prefix 开头的词条。 */
-    private fun prefixCompletionEntries(prefix: String, cap: Int, extraKeys: List<String>): List<Entry> {
+    /**
+     * 混合拼音末尾补全：找出词典/扩展词/用户词中完整拼音 key 以 prefix 开头的词条。
+     * 同一 prefix 在一次 computeMixedDp 内最多真正扫描一次；缓存完整 10 条排序结果，cap 更小时取前 cap 条，
+     * 与直接按 cap 截断结果完全一致（候选集合与排序不依赖 cap）。
+     */
+    private fun prefixCompletionEntries(
+        prefix: String,
+        cap: Int,
+        extraKeys: List<String>,
+        scratch: MixedSearchScratch
+    ): List<Entry> {
+        val full = scratch.completionCache[prefix] ?: buildPrefixCompletionEntries(prefix, extraKeys, scratch).also {
+            scratch.completionCache[prefix] = it
+        }
+        if (full.size <= cap) return full
+        return ArrayList(full.subList(0, cap))
+    }
+
+    private fun buildPrefixCompletionEntries(
+        prefix: String,
+        extraKeys: List<String>,
+        scratch: MixedSearchScratch
+    ): List<Entry> {
         val best = LinkedHashMap<String, Entry>()
         fun offer(e: Entry) {
             if (e.word.isEmpty()) return
             val prev = best[e.word]
             if (prev == null || e.freq > prev.freq) best[e.word] = e
         }
-        val bytes = prefix.toByteArray(Charsets.US_ASCII)
-        var ki = dict.lowerBoundKey(bytes)
+        fun smallEntries(key: String): List<Entry> =
+            scratch.smallEntryCache.getOrPut(key) { exactEntries(key, 4) }
+
+        var ki = dict.lowerBoundKey(prefix)
         var scanned = 0
-        while (ki < dict.keyCount && scanned < 16 && dict.keyStartsWith(ki, bytes)) {
+        while (ki < dict.keyCount && scanned < 16 && dict.keyStartsWith(ki, prefix)) {
             val key = dict.keyString(ki)
-            for (e in exactEntries(key, 4)) offer(e)
+            for (e in smallEntries(key)) offer(e)
             ki++
             scanned++
         }
@@ -1239,7 +1318,7 @@ class PinyinEngine(
             var nk = 0
             while (s < extraKeys.size && nk < 10 && extraKeys[s].startsWith(prefix)) {
                 val key = extraKeys[s]
-                for (e in exactEntries(key, 4)) offer(e)
+                for (e in smallEntries(key)) offer(e)
                 s++
                 nk++
             }
@@ -1247,15 +1326,14 @@ class PinyinEngine(
         if (best.isEmpty()) return emptyList()
         val list = ArrayList(best.values)
         list.sortWith(compareByDescending<Entry> { it.freq }.thenBy { it.word })
-        return if (list.size > cap) ArrayList(list.subList(0, cap)) else list
+        return if (list.size > PREFIX_COMPLETION_MAX) ArrayList(list.subList(0, PREFIX_COMPLETION_MAX)) else list
     }
 
     private fun computeMixedDp(raw: String, fullCache: HashMap<String, List<Entry>>): MixedDpResult? {
         val n = raw.length
         if (n < 2) return null
         val extraKeys = extraKeysSnapshot()
-        val prefixCache = HashMap<String, Int>(256)
-        val budget = intArrayOf(MIXED_TOTAL_BUDGET)
+        val scratch = MixedSearchScratch(n).apply { budgetRemaining = MIXED_TOTAL_BUDGET }
         val dp = DoubleArray(n + 1) { negInf }
         val prev = IntArray(n + 1) { -1 }
         val prevWord = arrayOfNulls<String>(n + 1)
@@ -1285,7 +1363,7 @@ class PinyinEngine(
                 }
             }
             // 混合音节词边（含至少一个声母简拼，带固定惩罚）
-            val edges = collectMixedEdges(raw, i, extraKeys, prefixCache, budget)
+            val edges = collectMixedEdges(raw, i, extraKeys, fullCache, scratch)
             if (edges.isNotEmpty()) edgesByStart[i] = edges
             for (edge in edges) {
                 val e = edge.entry
@@ -1301,6 +1379,34 @@ class PinyinEngine(
         }
         if (maxReach <= 0) return null
         return MixedDpResult(dp, prev, prevWord, edgesByStart, maxReach)
+    }
+
+    /**
+     * 单次 computeMixedDp 调用内的可复用搜索暂存：去掉每条边搜索的 HashSet 分配与 "pos|prefix"
+     * 字符串拼接，并缓存前缀状态/补全结果/小词条查询；只在一次候选计算内存在，不常驻、不跨线程。
+     */
+    private class MixedSearchScratch(n: Int) {
+        private val visitedByPos = arrayOfNulls<HashSet<String>>(n + 1)
+        private val seenByPos = arrayOfNulls<HashSet<String>>(n + 1)
+        val prefixCache = HashMap<String, Long>(256)
+        val completionCache = HashMap<String, List<Entry>>(32)
+        val smallEntryCache = HashMap<String, List<Entry>>(64)
+        var budgetRemaining = 0
+
+        fun beginEdgeSearch() {
+            for (i in visitedByPos.indices) visitedByPos[i]?.clear()
+            for (i in seenByPos.indices) seenByPos[i]?.clear()
+        }
+
+        fun markVisited(pos: Int, prefix: String): Boolean {
+            val set = visitedByPos[pos] ?: HashSet<String>().also { visitedByPos[pos] = it }
+            return set.add(prefix)
+        }
+
+        fun markWord(pos: Int, word: String): Boolean {
+            val set = seenByPos[pos] ?: HashSet<String>().also { seenByPos[pos] = it }
+            return set.add(word)
+        }
     }
 
     private class BeamHyp(val text: String, val score: Double)
@@ -1507,7 +1613,7 @@ class PinyinEngine(
             for (l in 1..maxLen) {
                 val end = pos + l
                 if (end - start > 18) break
-                if (syllables.contains(raw.substring(pos, end))) {
+                if (isSyllable(raw, pos, end)) {
                     if (!seen[end]) {
                         seen[end] = true
                         out.add(end)
@@ -1598,5 +1704,7 @@ class PinyinEngine(
         private const val MIXED_MAX_SYLLABLES = 8
         private const val MIXED_MAX_SPAN = 18
         private const val MIXED_TOTAL_BUDGET = 4000
+        private const val SYLLABLE_TABLE_SIZE = 1024
+        private const val PREFIX_COMPLETION_MAX = 10
     }
 }

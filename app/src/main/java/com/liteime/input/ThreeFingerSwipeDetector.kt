@@ -1,7 +1,6 @@
 package com.liteime.input
 
 import android.view.MotionEvent
-import kotlin.math.abs
 
 /**
  * 识别联想触控板的三指上/下滑。
@@ -22,6 +21,8 @@ internal class ThreeFingerSwipeDetector(
     private var startCy = 0f
     private var lastCx = 0f
     private var lastCy = 0f
+    private var tmpCx = 0f
+    private var tmpCy = 0f
 
     fun onEvent(ev: MotionEvent) {
         if (!TouchpadRules.isPointerDevice(ev)) return
@@ -65,43 +66,61 @@ internal class ThreeFingerSwipeDetector(
     }
 
     private fun start(ev: MotionEvent) {
-        val (cx, cy) = centroid(ev)
-        startCx = cx
-        startCy = cy
-        lastCx = cx
-        lastCy = cy
+        computeCentroid(ev)
+        startCx = tmpCx
+        startCy = tmpCy
+        lastCx = tmpCx
+        lastCy = tmpCy
         tracking = true
     }
 
     private fun update(ev: MotionEvent) {
-        val (cx, cy) = centroid(ev)
-        lastCx = cx
-        lastCy = cy
+        computeCentroid(ev)
+        lastCx = tmpCx
+        lastCy = tmpCy
     }
 
     private fun finish() {
         tracking = false
         val dx = lastCx - startCx
         val dy = lastCy - startCy
-        if (abs(dy) < thresholdPx) return
-        if (abs(dy) < abs(dx) * VERTICAL_DOMINANCE) return
-        if (dy > 0f) onSwipeDown() else onSwipeUp()
+        when (ThreeFingerSwipePolicy.decide(dx, dy, thresholdPx)) {
+            ThreeFingerSwipePolicy.Result.UP -> onSwipeUp()
+            ThreeFingerSwipePolicy.Result.DOWN -> onSwipeDown()
+            ThreeFingerSwipePolicy.Result.NONE -> Unit
+        }
     }
 
-    private fun centroid(ev: MotionEvent): Pair<Float, Float> {
+    /** 直接写入 tmpCx/tmpCy，避免每帧创建 Pair 对象。 */
+    private fun computeCentroid(ev: MotionEvent) {
+        val n = ev.pointerCount
+        if (n <= 0) {
+            tmpCx = startCx
+            tmpCy = startCy
+            return
+        }
         var sx = 0f
         var sy = 0f
-        var n = 0
-        for (i in 0 until ev.pointerCount) {
+        for (i in 0 until n) {
             sx += ev.getX(i)
             sy += ev.getY(i)
-            n++
         }
-        if (n == 0) return startCx to startCy
-        return (sx / n) to (sy / n)
+        tmpCx = sx / n
+        tmpCy = sy / n
     }
+}
 
-    companion object {
-        private const val VERTICAL_DOMINANCE = 1.15f
+/** 三指滑动方向判定（纯逻辑，不依赖 Android，便于单测）。 */
+internal object ThreeFingerSwipePolicy {
+    private const val VERTICAL_DOMINANCE = 1.15f
+
+    enum class Result { NONE, UP, DOWN }
+
+    fun decide(dx: Float, dy: Float, thresholdPx: Float): Result {
+        val absDy = if (dy < 0f) -dy else dy
+        val absDx = if (dx < 0f) -dx else dx
+        if (absDy < thresholdPx) return Result.NONE
+        if (absDy < absDx * VERTICAL_DOMINANCE) return Result.NONE
+        return if (dy > 0f) Result.DOWN else Result.UP
     }
 }

@@ -50,7 +50,9 @@ class SoftKeyboardView(
         val shift: Boolean = false,
         val capsLock: Boolean = false,
         val symbols: Boolean = false,
-        val split: Boolean = false
+        val split: Boolean = false,
+        /** 中文标点开关（Ctrl+. 或设置页切换后，软键盘标点标签同步）。 */
+        val chinesePunct: Boolean = true
     )
 
     companion object {
@@ -332,10 +334,13 @@ class SoftKeyboardView(
 
     // ---------------- 绘制 ----------------
 
-    private fun punctLabel(kind: Int): String = when (kind) {
-        PUNCT_COMMA -> if (state.chineseMode) "，" else ","
-        PUNCT_PERIOD -> if (state.chineseMode) "。" else "."
-        else -> if (state.chineseMode) "？" else "?"
+    private fun punctLabel(kind: Int): String {
+        val cn = state.chineseMode && state.chinesePunct
+        return when (kind) {
+            PUNCT_COMMA -> if (cn) "，" else ","
+            PUNCT_PERIOD -> if (cn) "。" else "."
+            else -> if (cn) "？" else "?"
+        }
     }
 
     override fun onDraw(canvas: Canvas) {

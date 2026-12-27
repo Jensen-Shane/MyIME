@@ -23,6 +23,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.CursorAnchorInfo
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import android.widget.LinearLayout
 import android.widget.Toast
@@ -51,6 +52,7 @@ class LiteImeService : InputMethodService() {
         private const val KEY_SOFT_LAYOUT = "soft_layout"
         private const val KEY_CLIPBOARD_ENABLED = "clipboard_enabled"
         private const val KEY_CHINESE_PUNCT = "chinese_punct"
+        private const val KEY_FULL_WIDTH = "full_width"
         private const val LAYOUT_MERGED = "merged"
         private const val LAYOUT_SPLIT = "split"
         private const val LAYER_LETTERS = 0
@@ -109,6 +111,18 @@ class LiteImeService : InputMethodService() {
     /** candidates 对应的输入串，用于判断结果是否落后于当前 raw（防止快打时误上屏旧候选）。 */
     private var candidatesRaw = ""
     private var page = 0
+    /** 当前页内焦点候选下标（0..PAGE_SIZE-1），空格/回车等上屏焦点候选；↑/↓ 只改它并重绘。 */
+    private var focusIndex = 0
+    /** 组字拼音内的光标位置（0..raw.length），仅编辑时用；纯 ←/→ 移动不重算候选。 */
+    private var rawCursor = 0
+    /** 宿主最近上报的选区 / 组合区绝对位置（仅 Int，无分配）；用于把组字内光标换算成 setSelection 绝对位置。 */
+    private var hostSelStart = -1
+    private var hostSelEnd = -1
+    private var hostCompStart = -1
+    private var hostCompEnd = -1
+    /** 刚请求宿主把光标放进组合区内部的目标绝对位置；用于过滤事务里迟到的“光标在末尾”回调。 */
+    private var pendingHostCursorAbs = -1
+    private var pendingHostCursorAt = 0L
 
     // ---- 宿主兼容档案 & 输入事务（0.9.8：从底层避免拼音丢失 / 候选窗闪烁 / 宽度乱跳） ----
     private var hostCompat: HostCompat? = null
@@ -145,10 +159,11 @@ class LiteImeService : InputMethodService() {
     private val sessionParts = StringBuilder()
     private var sessionSteps = 0
 
-    // Shift 单独按下判定 / 引号开合
+    // Shift 单独按下判定 / 引号开合 / 全角模式
     private var shiftDownAlone = false
     private var openDoubleQuote = true
     private var openSingleQuote = true
+    private var fullWidth = false
 
     // ---- 候选条 ----
     private var stripView: CandidateStripView? = null
@@ -256,7 +271,11 @@ class LiteImeService : InputMethodService() {
             candidates = list
             candidatesRaw = r
             val maxPage = if (list.isEmpty()) 0 else (list.size - 1) / PAGE_SIZE
-            if (page > maxPage) page = maxPage
+            if (page > maxPage) {
+                page = maxPage
+                focusIndex = 0
+            }
+            focusIndex = InteractionPolicy.clampFocus(focusIndex, InteractionPolicy.slotCount(page, PAGE_SIZE, list.size))
             renderBar()
         }
     }
@@ -423,6 +442,7 @@ class LiteImeService : InputMethodService() {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         hostCompat = HostCompat(prefs!!)
         chineseMode = prefs?.getBoolean(KEY_CHINESE, true) ?: true
+        fullWidth = prefs?.getBoolean(KEY_FULL_WIDTH, false) ?: false
         active = this
         val wt = HandlerThread("LiteImeCand").also { it.start() }
         workerThread = wt
@@ -609,6 +629,7 @@ class LiteImeService : InputMethodService() {
     /** 设置页恢复备份后调用：从磁盘重新读取所有数据并刷新界面。 */
     fun onBackupRestored() {
         chineseMode = prefs?.getBoolean(KEY_CHINESE, true) ?: true
+        fullWidth = prefs?.getBoolean(KEY_FULL_WIDTH, false) ?: false
         engine?.setFuzzy(loadFuzzyConfig())
         clipStore?.load()
         panelClipItems = if (isClipboardEnabled()) (clipStore?.all() ?: emptyList()) else emptyList()
@@ -775,12 +796,12 @@ class LiteImeService : InputMethodService() {
         panelClipItems = if (isClipboardEnabled()) (clipStore?.all() ?: emptyList()) else emptyList()
     }
 
-    /** 从扩展面板插入文本：先结束正在进行的组字（上屏首选），再插入；按需收起面板。 */
+    /** 从扩展面板插入文本：先结束正在进行的组字（上屏焦点候选），再插入；按需收起面板。 */
     private fun insertPanelText(text: String, collapseAfter: Boolean) {
         if (!inputActive) return
         suppressPanelAutoCollapse = true
         try {
-            commitFirstAndFlush()
+            commitFocusedAndFlush()
             commitTextToHost(text)
             lastContextKey = null
         } finally {
@@ -807,7 +828,8 @@ class LiteImeService : InputMethodService() {
                 shift = shiftOn || capsLock,
                 capsLock = capsLock,
                 symbols = keyboardLayer == LAYER_SYMBOLS,
-                split = resolveSplitLayout()
+                split = resolveSplitLayout(),
+                chinesePunct = isChinesePunctuationEnabled()
             )
         )
         val rows = if (keyboardLayer == LAYER_SYMBOLS) 5 else 4
@@ -968,7 +990,9 @@ class LiteImeService : InputMethodService() {
             total = candidates.size,
             expanded = panelExpanded,
             capsLock = capsLock,
-            showPreedit = !hostProfile.preeditInHost && !(softShown || isInputViewShown)
+            showPreedit = !hostProfile.preeditInHost && !(softShown || isInputViewShown),
+            composingCursor = rawCursor,
+            focus = focusIndex.coerceIn(0, PAGE_SIZE - 1)
         )
     }
 
@@ -1084,14 +1108,22 @@ class LiteImeService : InputMethodService() {
         candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        // 先记录宿主真实选区/组合区（只写几个 Int，无分配/无日志），
+        // 批量事务内也记录，事务结束后可立即用于把组字光标放进组合区内部。
+        hostSelStart = newSelStart
+        hostSelEnd = newSelEnd
+        hostCompStart = candidatesStart
+        hostCompEnd = candidatesEnd
         // 我们在批量编辑事务内部（setComposingText / commitText / endBatchEdit）触发的同步回调：
         // 统一等事务结束后的状态机渲染，避免宿主中途回调把旧 raw/旧候选重新显示出来。
         if (hostMutationDepth > 0) return
         val changed = newSelStart != oldSelStart || newSelEnd != oldSelEnd ||
             candidatesStart != candidatesEnd
         // 组字期间宿主会随 setComposingText / 重绘频繁回调选区，且不同输入框上报的 composing 区间并不一致。
-        // 此时只请求刷新光标锚点，绝不标脏或丢弃上一有效锚点（避免短暂空窗把候选窗丢到屏幕底部）。
+        // 此时只同步合法选区内的光标并请求刷新光标锚点，绝不标脏或丢弃上一有效锚点
+        // （避免短暂空窗把候选窗丢到屏幕底部）。
         if (composing && raw.isNotEmpty()) {
+            syncRawCursorFromHost(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
             if (changed || textAnchorDirty) requestCursorMonitor()
             return
         }
@@ -1548,7 +1580,10 @@ class LiteImeService : InputMethodService() {
             collapsePanel()
             val hadComposition = raw.isNotEmpty() || candidates.isNotEmpty()
             if (hadComposition) {
+                resetHostSelection()
                 raw.setLength(0)
+                rawCursor = 0
+                focusIndex = 0
                 composing = false
                 candidates = emptyList()
                 candidatesRaw = ""
@@ -1718,8 +1753,51 @@ class LiteImeService : InputMethodService() {
 
     // ---------------- 状态工具 ----------------
 
+    private fun resetHostSelection() {
+        hostSelStart = -1
+        hostSelEnd = -1
+        hostCompStart = -1
+        hostCompEnd = -1
+        pendingHostCursorAbs = -1
+        pendingHostCursorAt = 0L
+    }
+
+    /**
+     * 非本输入法批量事务引起的宿主选区变化（组合区内点选/宿主自行移动光标）时，
+     * 跟随宿主真实光标更新 rawCursor，后续插删与退格保持在同一位置。
+     */
+    private fun syncRawCursorFromHost(selStart: Int, selEnd: Int, compStart: Int, compEnd: Int) {
+        if (raw.isEmpty() || selStart != selEnd) return
+        val pending = pendingHostCursorAbs
+        if (pending >= 0) {
+            if (selStart == pending) {
+                pendingHostCursorAbs = -1
+                return
+            }
+            val fresh = SystemClock.uptimeMillis() - pendingHostCursorAt < 200L
+            // 事务里 setComposingText(text, 1) 产生的“光标在组字末尾”回调可能晚于 setSelection 到达：
+            // 这是本次移动请求的中间态，不是用户拖动光标，忽略并继续等待目标选区回调。
+            if (fresh && rawCursor < raw.length && compEnd - compStart == raw.length &&
+                selStart == compEnd
+            ) {
+                return
+            }
+            pendingHostCursorAbs = -1
+        }
+        val abs = InteractionPolicy.absoluteCursor(compStart, compEnd, raw.length, selStart - compStart)
+            ?: return
+        val pos = abs - compStart
+        if (pos != rawCursor) {
+            rawCursor = pos
+            refreshPreeditCursorOnly()
+        }
+    }
+
     private fun clearState() {
+        resetHostSelection()
         raw.setLength(0)
+        rawCursor = 0
+        focusIndex = 0
         composing = false
         candidates = emptyList()
         candidatesRaw = ""
@@ -1777,20 +1855,73 @@ class LiteImeService : InputMethodService() {
         }
     }
 
-    private fun setComposingText(text: String) {
-        val ic = currentInputConnection ?: return
+    /**
+     * cursor 是组字拼音内的光标偏移（0..text.length，默认末尾）。
+     * InputConnection.setComposingText 的正数 newCursorPosition 只能相对“文本末尾”定位，
+     * 不能把宿主光标放进组合文本内部；因此始终用 1 定位到末尾，仅当光标在组字中间时
+     * 在同一批量事务里再调用 setSelection(绝对位置, 绝对位置)。
+     * probe=false 用于纯光标移动，避免再触发宿主探测查询。
+     * @return true 表示组合文本已更新且光标已处于目标位置（末尾或成功进入组字内部）。
+     */
+    private fun setComposingText(text: String, cursor: Int = text.length, probe: Boolean = true): Boolean {
+        val ic = currentInputConnection ?: return false
+        val pos = cursor.coerceIn(0, text.length)
         var ok = false
+        var placed = pos == text.length
         hostBatch {
             try {
                 ok = ic.setComposingText(text, 1)
             } catch (_: Throwable) {
             }
+            if (ok && pos < text.length) {
+                placed = placeHostCursorInComposition(ic, text.length, pos)
+            }
         }
-        probeComposingHost(text, ok)
-        if (!ok && hostProfile.preeditInHost && !hostProfile.known) {
-            hostProfile = hostProfile.copy(preeditInHost = false)
-            Log.i(TAG, "host rejects setComposingText -> enable preedit capsule key=$hostKey")
+        if (probe && pos == text.length) {
+            probeComposingHost(text, ok)
+            if (!ok && hostProfile.preeditInHost && !hostProfile.known) {
+                hostProfile = hostProfile.copy(preeditInHost = false)
+                Log.i(TAG, "host rejects setComposingText -> enable preedit capsule key=$hostKey")
+            }
         }
+        return ok && placed
+    }
+
+    /**
+     * 把宿主光标放进组合文本内部。优先用宿主上报的组合区（零额外查询）；
+     * 仅当组合区不可信时走低频 getExtractedText 兜底（只发生在方向键/中间插删）。
+     */
+    private fun placeHostCursorInComposition(ic: InputConnection, textLen: Int, cursor: Int): Boolean {
+        var abs = InteractionPolicy.absoluteCursor(hostCompStart, hostCompEnd, textLen, cursor)
+        if (abs == null) {
+            abs = try {
+                val req = ExtractedTextRequest()
+                req.hintMaxChars = textLen + 32
+                req.flags = 0
+                val et = ic.getExtractedText(req, 0)
+                if (et != null) {
+                    InteractionPolicy.cursorFromExtracted(
+                        et.startOffset + et.selectionStart,
+                        et.startOffset + et.selectionEnd,
+                        textLen,
+                        cursor
+                    )
+                } else null
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        if (abs == null) return false
+        val applied = try {
+            ic.setSelection(abs, abs)
+        } catch (_: Throwable) {
+            false
+        }
+        if (applied) {
+            pendingHostCursorAbs = abs
+            pendingHostCursorAt = SystemClock.uptimeMillis()
+        }
+        return applied
     }
 
     /** 仅在新组字前两次按键探测宿主是否真的接收/显示 composing text，避免每键额外 binder 查询。 */
@@ -1842,18 +1973,23 @@ class LiteImeService : InputMethodService() {
     private fun recompute(resetPage: Boolean = true) {
         val eng = engine
         val r = raw.toString()
-        if (resetPage) page = 0
+        if (resetPage) {
+            page = 0
+            focusIndex = 0
+        }
         candidateGen++
         val gen = candidateGen
         if (r.isEmpty()) {
             candidates = emptyList()
             candidatesRaw = ""
+            focusIndex = 0
             renderBar()
             return
         }
         if (eng == null) {
             candidates = emptyList()
             candidatesRaw = ""
+            focusIndex = 0
             renderBar()
             return
         }
@@ -1882,13 +2018,16 @@ class LiteImeService : InputMethodService() {
         candidates = if (r.isNotEmpty() && eng != null) eng.candidates(r, PinyinEngine.CANDIDATE_LIMIT, ctx) else emptyList()
         candidatesRaw = r
         page = 0
+        focusIndex = 0
     }
 
     // ---------------- 组字流程 ----------------
 
     private fun startComposition(letter: Char) {
+        resetHostSelection()
         raw.setLength(0)
         raw.append(letter)
+        rawCursor = raw.length
         composing = true
         compositionMaxWidth = 0
         compositionLeftLocked = null
@@ -1904,17 +2043,25 @@ class LiteImeService : InputMethodService() {
 
     private fun appendLetter(letter: Char) {
         if (raw.length >= MAX_RAW) return
-        raw.append(letter)
+        rawCursor = InteractionPolicy.insertAt(raw, rawCursor, letter)
         if (sessionSteps == 0) sessionInput = raw.toString()
         // 保持上一帧完整候选条可见，直到新候选算好一次性替换；绝不先 renderBar 旧/空候选造成闪烁
-        setComposingText(raw.toString())
+        if (!setComposingText(raw.toString(), rawCursor)) rawCursor = raw.length
         recompute()
     }
 
     private fun backspaceInComposition() {
         if (raw.isEmpty()) return
-        raw.deleteCharAt(raw.length - 1)
+        val before = rawCursor.coerceIn(0, raw.length)
+        if (before <= 0) {
+            rawCursor = 0
+            return
+        }
+        rawCursor = InteractionPolicy.deleteBefore(raw, before)
         if (raw.isEmpty()) {
+            rawCursor = 0
+            focusIndex = 0
+            resetHostSelection()
             clearComposingText()
             composing = false
             candidates = emptyList()
@@ -1935,9 +2082,23 @@ class LiteImeService : InputMethodService() {
             renderBar()
         } else {
             if (sessionSteps == 0) sessionInput = raw.toString()
-            setComposingText(raw.toString())
+            if (!setComposingText(raw.toString(), rawCursor)) rawCursor = raw.length
             recompute()
         }
+    }
+
+    /** 组字中 ←/→：只在未上屏拼音内移动宿主光标，不重算候选、不刷新候选条。 */
+    private fun moveCompositionCursor(delta: Int) {
+        if (!composing || raw.isEmpty()) return
+        val target = (rawCursor + delta).coerceIn(0, raw.length)
+        if (target == rawCursor) return
+        if (setComposingText(raw.toString(), target, probe = false)) {
+            rawCursor = target
+        } else {
+            // 宿主不接受把光标放进组合区内部：保持内部光标与宿主末尾一致，绝不破坏组合文本。
+            rawCursor = raw.length
+        }
+        refreshPreeditCursorOnly()
     }
 
     private fun cancelComposition() {
@@ -1945,7 +2106,7 @@ class LiteImeService : InputMethodService() {
         clearState()
     }
 
-    /** 回车/符号等：原样上屏当前拼音串并结束组字；先隐藏候选条清状态，再提交宿主。 */
+    /** 回车/符号/切换语言/打大写英文等：原样上屏当前拼音串并结束组字；先隐藏候选条清状态，再提交宿主。 */
     private fun commitRawText() {
         val r = raw.toString()
         if (r.isEmpty()) {
@@ -1953,15 +2114,16 @@ class LiteImeService : InputMethodService() {
             return
         }
         clearState()
-        commitTextToHost(r)
+        commitTextToHost(if (fullWidth) InteractionPolicy.fullWidthText(r) else r)
         lastContextKey = null
     }
 
-    /** 组字中遇到需要「先上屏首选、再处理当前按键」的场景：保证组字状态彻底结束。 */
-    private fun commitFirstAndFlush() {
+    /** 组字中遇到需要「先上屏当前焦点候选、再处理当前按键」的场景：保证组字状态彻底结束。 */
+    private fun commitFocusedAndFlush() {
         if (!composing) return
-        ensureFreshSync()
-        if (candidates.isNotEmpty()) selectCandidate(0) else commitRawText()
+        if (candidatesRaw != raw.toString()) ensureFreshSync()
+        val idx = page * PAGE_SIZE + focusIndex.coerceIn(0, PAGE_SIZE - 1)
+        if (idx in candidates.indices) selectCandidate(idx) else commitRawText()
         if (composing) commitRawText()
     }
 
@@ -1979,7 +2141,10 @@ class LiteImeService : InputMethodService() {
         if (remaining.isEmpty()) {
             // 1) 先把内部状态与 UI 收成空闲态并立即隐藏候选窗：
             //    宿主随后同步回调 onUpdateSelection/onUpdateCursorAnchorInfo 时看到的是空 raw，不会把旧候选重新画出来。
+            resetHostSelection()
             raw.setLength(0)
+            rawCursor = 0
+            focusIndex = 0
             composing = false
             candidates = emptyList()
             candidatesRaw = ""
@@ -2012,6 +2177,8 @@ class LiteImeService : InputMethodService() {
             // 旧候选条保持可见，后台算出剩余 raw 的新候选后一次性替换，无中间空帧/闪烁。
             raw.setLength(0)
             raw.append(remaining)
+            rawCursor = remaining.length
+            resetHostSelection()
             var ok = false
             hostBatch {
                 try {
@@ -2087,15 +2254,82 @@ class LiteImeService : InputMethodService() {
         val p = page + delta
         if (p < 0 || p >= pageCount) return
         page = p
+        focusIndex = 0
         renderBar()
     }
 
+    /**
+     * ↑/↓ 移动候选焦点：页内移动只改 focusIndex 并让候选条重绘（不重建状态、不重排窗口、不重算候选）；
+     * 只有跨页时才走一次完整 renderBar 换页。
+     */
+    private fun moveFocus(delta: Int) {
+        if (!composing || candidates.isEmpty() || candidatesRaw != raw.toString()) return
+        val packed = InteractionPolicy.moveFocus(page, focusIndex, PAGE_SIZE, candidates.size, delta)
+        val newPage = InteractionPolicy.pageOf(packed)
+        val newFocus = InteractionPolicy.focusOf(packed)
+        if (newPage == page && newFocus == focusIndex) return
+        val pageChanged = newPage != page
+        page = newPage
+        focusIndex = newFocus
+        if (pageChanged) renderBar() else refreshFocusOnly()
+    }
+
+    /** 焦点移动的轻量刷新路径：只更新可见候选条的焦点并重绘，不触碰窗口布局与候选引擎。 */
+    private fun refreshFocusOnly() {
+        val f = focusIndex
+        if (softShown || isInputViewShown) {
+            keyboardStrip?.setFocus(f)
+        } else if (usingOverlay) {
+            if (raw.isNotEmpty()) caretWindow?.view?.setFocus(f)
+        } else {
+            stripView?.setFocus(f)
+        }
+    }
+
+    /** 组字光标移动的轻量刷新：只更新宿主不绘制预编辑时的拼音胶囊内光标，不重排窗口/不重算候选。 */
+    private fun refreshPreeditCursorOnly() {
+        val c = rawCursor
+        if (softShown || isInputViewShown) {
+            keyboardStrip?.setPreeditCursor(c)
+        } else if (usingOverlay) {
+            caretWindow?.view?.setPreeditCursor(c)
+        } else {
+            stripView?.setPreeditCursor(c)
+        }
+    }
+
+    /**
+     * 切换中/英：组字中按微软拼音逻辑，已打拼音原样作为英文上屏（不选候选、不学习、不触发同步算候选），
+     * 再切换模式。先切模式再提交，让 clearState 的一次 renderBar 直接画出新模式的空闲标签。
+     */
     private fun toggleMode() {
-        commitFirstAndFlush()
         chineseMode = !chineseMode
         prefs?.edit()?.putBoolean(KEY_CHINESE, chineseMode)?.apply()
+        if (composing) commitRawText() else renderBar()
         refreshSoftKeyboard()
-        renderBar()
+    }
+
+    /** Shift+Space：切换全角/半角（持久化）。只影响直输的 ASCII 可打印字符，不碰中文候选。 */
+    private fun toggleFullWidth() {
+        fullWidth = !fullWidth
+        prefs?.edit()?.putBoolean(KEY_FULL_WIDTH, fullWidth)?.apply()
+        try {
+            Toast.makeText(this, if (fullWidth) "全角" else "半角", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+        }
+        Log.i(TAG, "fullWidth -> $fullWidth")
+    }
+
+    /** Ctrl+.：中文模式下切换中文标点开关（与设置页共用 chinese_punct 偏好），软键盘标点同步刷新。 */
+    private fun toggleChinesePunctuation() {
+        val on = !isChinesePunctuationEnabled()
+        prefs?.edit()?.putBoolean(KEY_CHINESE_PUNCT, on)?.apply()
+        refreshSoftKeyboard()
+        try {
+            Toast.makeText(this, if (on) "中文标点：开" else "中文标点：关", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+        }
+        Log.i(TAG, "chinesePunct -> $on")
     }
 
     private fun toggleSoftKeyboard() {
@@ -2176,6 +2410,11 @@ class LiteImeService : InputMethodService() {
         }
     }
 
+    /** 直输英文/数字/符号等字面文本：全角开启时转全角，默认半角路径无额外开销。 */
+    private fun commitLiteral(text: String) {
+        if (text.isNotEmpty()) commitPlain(if (fullWidth) InteractionPolicy.fullWidthText(text) else text)
+    }
+
     private fun resetShiftIfNeeded() {
         if (shiftOn && !capsLock) {
             shiftOn = false
@@ -2186,16 +2425,16 @@ class LiteImeService : InputMethodService() {
     private fun softLetter(c: Char) {
         val upper = shiftOn || capsLock
         if (engine == null || !chineseMode) {
-            commitPlain(if (upper) c.uppercaseChar().toString() else c.toString())
+            commitLiteral(if (upper) c.uppercaseChar().toString() else c.toString())
             resetShiftIfNeeded()
             return
         }
         // 中文模式
         if (composing) {
             if (upper) {
-                // 与硬件一致：组字中 Shift/Caps+字母 = 先上屏首选，再输出大写字母
-                commitFirstAndFlush()
-                commitPlain(c.uppercaseChar().toString())
+                // 与硬件/微软一致：组字中 Shift/Caps+字母 = 拼音原样作为英文上屏，再输出大写字母
+                commitRawText()
+                commitLiteral(c.uppercaseChar().toString())
                 resetShiftIfNeeded()
             } else {
                 appendLetter(c)
@@ -2203,7 +2442,7 @@ class LiteImeService : InputMethodService() {
             return
         }
         if (upper) {
-            commitPlain(c.uppercaseChar().toString())
+            commitLiteral(c.uppercaseChar().toString())
             resetShiftIfNeeded()
         } else {
             startComposition(c)
@@ -2247,7 +2486,7 @@ class LiteImeService : InputMethodService() {
 
     private fun softSpace() {
         if (composing) {
-            commitFirstAndFlush()
+            commitFocusedAndFlush()
         } else {
             commitPlain(" ")
         }
@@ -2274,12 +2513,12 @@ class LiteImeService : InputMethodService() {
             SoftKeyboardView.PUNCT_PERIOD -> if (cn) "。" else "."
             else -> if (cn) "？" else "?"
         }
-        commitFirstAndFlush()
-        commitPlain(text)
+        commitFocusedAndFlush()
+        if (cn) commitPlain(text) else commitLiteral(text)
     }
 
     private fun softSymbol(text: String) {
-        commitFirstAndFlush()
+        commitFocusedAndFlush()
         commitPlain(text)
     }
 
@@ -2308,12 +2547,19 @@ class LiteImeService : InputMethodService() {
                 toggleSoftKeyboard()
                 return true
             }
+            // Ctrl+.：中文模式下切换中文/英文标点（与微软拼音一致，英文模式不生效）
+            if (keyCode == KeyEvent.KEYCODE_PERIOD && event.isCtrlPressed &&
+                !event.isAltPressed && !event.isMetaPressed && chineseMode
+            ) {
+                if (event.repeatCount == 0) toggleChinesePunctuation()
+                return true
+            }
             if (event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
                 if (keyCode == KeyEvent.KEYCODE_V) {
                     val text = readSystemClipboardText()
                     if (!text.isNullOrEmpty()) {
                         collapsePanel()
-                        commitFirstAndFlush()
+                        commitFocusedAndFlush()
                         commitTextToHost(text)
                         lastContextKey = null
                         recordClipboardText(text)
@@ -2363,6 +2609,18 @@ class LiteImeService : InputMethodService() {
         val shiftPressed = event.isShiftPressed
         shiftDownAlone = false
 
+        // ---- Shift+Space：切换全角/半角（微软拼音快捷键） ----
+        if (keyCode == KeyEvent.KEYCODE_SPACE && shiftPressed) {
+            if (event.repeatCount == 0) toggleFullWidth()
+            return true
+        }
+
+        // ---- 键盘上的语言切换键：与 Shift 单击一致，组字中把拼音原样作为英文上屏再切模式 ----
+        if (keyCode == KeyEvent.KEYCODE_LANGUAGE_SWITCH) {
+            if (event.repeatCount == 0) toggleMode()
+            return true
+        }
+
         if (engine == null) return super.onKeyDown(keyCode, event)
 
         // ---- 字母键 ----
@@ -2371,15 +2629,15 @@ class LiteImeService : InputMethodService() {
             // 大写锁定开启时：标准 Caps 语义（Caps+Shift 输出小写），直接输出英文，不进入拼音组字
             val upper = if (capsLock) !shiftPressed else shiftPressed
             if (!chineseMode || capsLock) {
-                if (composing) commitFirstAndFlush()
-                commitPlain((if (upper) letter.uppercaseChar() else letter).toString())
+                if (composing) commitRawText()
+                commitLiteral((if (upper) letter.uppercaseChar() else letter).toString())
                 return true
             }
             if (composing) {
                 if (shiftPressed) {
-                    // 组字中 Shift+字母：先上屏首选，再输出大写字母（不切换中英）
-                    commitFirstAndFlush()
-                    commitPlain(letter.uppercaseChar().toString())
+                    // 组字中 Shift+字母：拼音原样作为英文上屏，再输出大写字母（不切换中英、不选首选中文）
+                    commitRawText()
+                    commitLiteral(letter.uppercaseChar().toString())
                     return true
                 }
                 appendLetter(letter)
@@ -2387,7 +2645,7 @@ class LiteImeService : InputMethodService() {
             }
             // 未组字时的 Shift+字母：直接输出大写英文，不进入拼音
             if (shiftPressed) {
-                commitPlain(letter.uppercaseChar().toString())
+                commitLiteral(letter.uppercaseChar().toString())
                 return true
             }
             startComposition(letter)
@@ -2397,7 +2655,7 @@ class LiteImeService : InputMethodService() {
         // ---- 空格 ----
         if (keyCode == KeyEvent.KEYCODE_SPACE) {
             if (composing) {
-                commitFirstAndFlush()
+                commitFocusedAndFlush()
                 return true
             }
             return super.onKeyDown(keyCode, event)
@@ -2427,14 +2685,30 @@ class LiteImeService : InputMethodService() {
             return true
         }
 
-        // ---- 组字中的翻页 / 数字选词 ----
+        // ---- 组字中的焦点移动 / 光标移动 / 翻页 / 数字选词 ----
         if (composing) {
             when (keyCode) {
-                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_PAGE_UP -> {
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    moveFocus(-1)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    moveFocus(1)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    moveCompositionCursor(-1)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    moveCompositionCursor(1)
+                    return true
+                }
+                KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_MINUS -> {
                     changePage(-1)
                     return true
                 }
-                KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_PAGE_DOWN -> {
+                KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_EQUALS -> {
                     changePage(1)
                     return true
                 }
@@ -2459,16 +2733,25 @@ class LiteImeService : InputMethodService() {
             if (isChinesePunctuationEnabled()) {
                 val punct = chinesePunctuation(keyCode, shiftPressed)
                 if (punct != null) {
-                    commitFirstAndFlush()
+                    commitFocusedAndFlush()
                     commitTextToHost(punct)
                     lastContextKey = null
                     return true
                 }
             }
-            // 组字中遇到未映射的可打印键：先上屏首选，再让按键照常透传
+            // 组字中遇到未映射的可打印键：先上屏焦点候选，再让按键照常透传
             if (composing && isLikelyPrintable(keyCode)) {
-                commitFirstAndFlush()
+                commitFocusedAndFlush()
                 return super.onKeyDown(keyCode, event)
+            }
+        }
+
+        // ---- 全角模式：空闲直输的数字/符号（字母已在上面处理，中文标点已优先映射）转全角 ----
+        if (fullWidth && !composing) {
+            val ch = event.unicodeChar
+            if (ch in 0x21..0x7E) {
+                commitLiteral(InteractionPolicy.fullWidthChar(ch.toChar()).toString())
+                return true
             }
         }
 

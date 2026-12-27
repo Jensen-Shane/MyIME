@@ -57,6 +57,13 @@ import kotlin.math.min
 class MainActivity : Activity() {
 
     private lateinit var prefs: SharedPreferences
+    /** 输入法服务里按 Ctrl+. 会改 chinese_punct，设置页在前台时跟着刷新开关样式。 */
+    private val punctPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == KEY_CHINESE_PUNCT) {
+            chinesePunct = prefs.getBoolean(KEY_CHINESE_PUNCT, true)
+            refreshPunctuationToggle()
+        }
+    }
     private lateinit var extStore: ExtPackStore
     private lateinit var phraseStore: PhraseStore
     private lateinit var userDict: UserDict
@@ -74,7 +81,7 @@ class MainActivity : Activity() {
     private var overlayDock = OverlayPrefs.DOCK_BOTTOM_RIGHT
     private var overlayOpacity = OverlayPrefs.DEFAULT_OPACITY
 
-    private lateinit var scrollView: ScrollView
+    private lateinit var scrollView: TrackpadScrollView
     private lateinit var contentFrame: FrameLayout
     private lateinit var contentRoot: LinearLayout
     private lateinit var testInput: EditText
@@ -148,20 +155,41 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
 
+    /** 两指滚动收尾时系统只补一个 cls=NONE 的单指 UP（无对应 DOWN）：通知滚动容器结算惯性，并吞掉该尾事件。 */
+    private fun consumeTrailingTrackpadUp(ev: MotionEvent): Boolean {
+        if (!TouchpadRules.isPointerDevice(ev)) return false
+        if (ev.classification != MotionEvent.CLASSIFICATION_NONE || ev.pointerCount != 1) return false
+        return when (ev.actionMasked) {
+            MotionEvent.ACTION_UP -> {
+                if (touchpadDownForwarded) false else {
+                    scrollView?.endTrackpadGestureFromRoot(true, ev.eventTime)
+                    true
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (touchpadDownForwarded) false else {
+                    scrollView?.endTrackpadGestureFromRoot(false, ev.eventTime)
+                    true
+                }
+            }
+            else -> false
+        }
+    }
+
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        TrackpadDiag.log("ActG", ev)
-        if (TouchpadRules.isPointerDevice(ev) &&
-            ev.classification == MotionEvent.CLASSIFICATION_NONE &&
-            ev.actionMasked == MotionEvent.ACTION_HOVER_ENTER
-        ) {
-            suppressTouchpadTouch = false
+        val pointer = TouchpadRules.isPointerDevice(ev)
+        val cls = ev.classification
+        if (pointer && cls == MotionEvent.CLASSIFICATION_NONE) {
+            threeFingerSwipeDetector.onEvent(ev)
+            if (ev.actionMasked == MotionEvent.ACTION_HOVER_ENTER) {
+                suppressTouchpadTouch = false
+            }
         }
         if (TouchpadRules.isRawMultiFingerTouch(ev)) return true
         return super.dispatchGenericMotionEvent(ev)
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        TrackpadDiag.log("ActT", ev)
         val pointer = TouchpadRules.isPointerDevice(ev)
         val cls = ev.classification
         if (pointer && cls == MotionEvent.CLASSIFICATION_NONE) {
@@ -176,6 +204,7 @@ class MainActivity : Activity() {
         // 页内不滚、不点击；系统 UI 仍通过输入监听按联想规则执行返回桌面/后台。
         if (TouchpadRules.isRawMultiFingerTouch(ev) || suppressTouchpadTouch) {
             if (!suppressTouchpadTouch) {
+                scrollView?.endTrackpadGestureFromRoot(false, ev.eventTime)
                 suppressTouchpadTouch = true
                 if (touchpadDownForwarded) {
                     val cancel = MotionEvent.obtain(ev)
@@ -195,15 +224,11 @@ class MainActivity : Activity() {
             }
             return true
         }
+        if (consumeTrailingTrackpadUp(ev)) return true
         if (pointer && cls == MotionEvent.CLASSIFICATION_NONE && ev.pointerCount == 1) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> touchpadDownForwarded = true
-                MotionEvent.ACTION_UP -> {
-                    val forwarded = touchpadDownForwarded
-                    touchpadDownForwarded = false
-                    // 两指滚动结束时系统只补一个 cls=NONE 的 UP，没有对应 DOWN，直接吞掉。
-                    if (!forwarded) return true
-                }
+                MotionEvent.ACTION_UP -> touchpadDownForwarded = false
                 MotionEvent.ACTION_CANCEL -> touchpadDownForwarded = false
             }
         }
@@ -306,6 +331,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        prefs.registerOnSharedPreferenceChangeListener(punctPrefListener)
         // 扩展面板 / 输入法里也可能切换布局或修改词包，回到设置页时同步最新值
         val oldLayout = layoutPref
         loadPrefsState()
@@ -323,6 +349,11 @@ class MainActivity : Activity() {
         refreshPhraseCard()
         refreshClipboardCard()
         refreshUserDictCard()
+    }
+
+    override fun onPause() {
+        prefs.unregisterOnSharedPreferenceChangeListener(punctPrefListener)
+        super.onPause()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -584,11 +615,12 @@ class MainActivity : Activity() {
     private fun performThreeFingerRecents() {
         val svc = RecentsAccessibilityService.instance
         if (svc != null && svc.openRecents()) return
-        Toast.makeText(
-            this,
-            "三指上滑打开后台需要启用「轻输入」无障碍服务（设置 > 无障碍），该服务只执行最近任务、不读取屏幕内容",
-            Toast.LENGTH_LONG
-        ).show()
+        val msg = if (RecentsAccessibilityService.isEnabled(this)) {
+            "三指手势服务正在连接，请稍后再试；如仍无效请到 设置 > 无障碍 重新开关「轻输入」"
+        } else {
+            "三指上滑打开后台需要启用「轻输入」无障碍服务（设置 > 无障碍），该服务只执行最近任务、不读取屏幕内容"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
     }
 
     private fun buildSystemCard(): View {
@@ -1172,15 +1204,16 @@ class MainActivity : Activity() {
         card.addView(cardTitle("使用小提示"))
         val tips = listOf(
             "空闲时默认是右下角小标签（可在「悬浮小标签」里换位置、调不透明度，或按住左侧六点拖动，松手自动记住）；开始打字后，候选条会单独出现在输入框附近。",
-            "每页固定 7 个候选：数字 1–7 选词、←/→ 翻页，8/9 留空不选；右侧可翻页、收藏首选、展开面板。",
+            "每页固定 7 个候选：数字 1–7 选词、↑/↓ 移动候选焦点、空格上屏焦点候选，←/→ 在拼音内移动光标，PageUp/PageDown（或 -/=）翻页，8/9 留空不选；右侧可翻页、收藏首选、展开面板。",
             "候选在后台线程计算并带缓存，快速连打只渲染最后一次结果；候选条参考微软拼音：短输入紧凑，长句给出「完整整句 + 短前缀/常用词」并按内容略加宽，不缩字号也不省略长词。",
-            "大写锁定：外接键盘按 Caps Lock；软键盘双击或长按 Shift 锁定，标签会显示「A 大写」。",
+            "Shift 单击或点「中/英」切换语言：组字中切换时已打的拼音原样作为英文上屏，不再选首选中文；组字中按 Shift+字母或 Caps Lock 打大写英文也同样原样上屏拼音。",
+            "大写锁定：外接键盘按 Caps Lock；软键盘双击或长按 Shift 锁定，标签会显示「A 大写」；Enter 原样上屏拼音，Esc 取消组字。",
             "点候选条右侧 ⌄ 打开扩展栏：常用 / 常用语 / 剪贴板 / 符号 / 表情；常用语与剪贴板点选后上屏并收起，符号和表情可连续点选。",
             "模糊音、扩展词库、常用语都在本页设置；扩展词库可导入示例交通工程词包，也可以从文件导入自己的小词包。",
             "外观可跟随系统深浅色，也可固定浅色或深色；切换后设置页、候选条、扩展面板和软键盘会一起变化。",
-            "「输入选项」可关闭中文标点：关闭后中文模式里外接键盘和软键盘都输出英文半角 , . ? !，写代码或公式时更方便。",
+            "「输入选项」可关闭中文标点：关闭后中文模式里外接键盘和软键盘都输出英文半角 , . ? !，写代码或公式时更方便；中文模式下按 Ctrl+. 也能随时切换（软键盘标点标签同步）。",
             "「用户词库与学习记录」可查看、删除单条学习词条或上下文搭配、清空全部，也可关闭上下文搭配联想；「备份与恢复」可打包设置、常用语、用户词库、上下文搭配、剪贴板和扩展词库。",
-            "Ctrl+C / Ctrl+X 复制的文字会记入本机剪贴板，Ctrl+V 由轻输入直接粘贴；Ctrl+Shift+空格 可临时呼出或收起软键盘。"
+            "Ctrl+C / Ctrl+X 复制的文字会记入本机剪贴板，Ctrl+V 由轻输入直接粘贴；Ctrl+Shift+空格 可临时呼出或收起软键盘；Shift+空格 切换全角/半角。"
         )
         for (t in tips) {
             val line = LinearLayout(this).apply {
@@ -2107,6 +2140,15 @@ class MainActivity : Activity() {
         box.addView(statusRow("系统启用", if (isEnabled) "已启用" else "未启用", if (isEnabled) 1 else 2, false))
         box.addView(statusRow("当前输入法", if (isCurrent) "使用中" else "未切换", if (isCurrent) 1 else 2, false))
         box.addView(statusRow("悬浮窗权限", if (overlay) "已允许" else "未允许", if (overlay) 1 else 2, false))
+        val gestureEnabled = RecentsAccessibilityService.isEnabled(this)
+        box.addView(
+            statusRow(
+                "三指手势",
+                if (gestureEnabled) "已启用" else "未启用",
+                if (gestureEnabled) 1 else 2,
+                false
+            )
+        )
         box.addView(
             statusRow(
                 "软键盘布局",

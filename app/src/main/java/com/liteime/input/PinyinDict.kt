@@ -90,23 +90,23 @@ class PinyinDict(data: ByteArray) {
         return String(data, keyBlobPos + from, to - from, Charsets.US_ASCII)
     }
 
-    private fun compareKeyWithPrefix(k: Int, prefix: ByteArray): Int {
+    private fun compareKeyWithPrefix(k: Int, prefix: String): Int {
         val from = readInt(keyOffPos + k * 4)
         val len = readInt(keyOffPos + (k + 1) * 4) - from
         val base = keyBlobPos + from
-        val m = if (len < prefix.size) len else prefix.size
+        val m = if (len < prefix.length) len else prefix.length
         for (i in 0 until m) {
             val a = data[base + i].toInt() and 0xFF
-            val b = prefix[i].toInt() and 0xFF
+            val b = prefix[i].code
             if (a != b) return a - b
         }
-        return if (len >= prefix.size) 0 else -1
+        return if (len >= prefix.length) 0 else -1
     }
 
-    fun keyStartsWith(k: Int, prefix: ByteArray): Boolean = compareKeyWithPrefix(k, prefix) == 0
+    fun keyStartsWith(k: Int, prefix: String): Boolean = compareKeyWithPrefix(k, prefix) == 0
 
-    /** 第一个 key >= prefix 的 key 下标（keyCount 表示没有）。 */
-    fun lowerBoundKey(prefix: ByteArray): Int {
+    /** 第一个 key >= prefix 的 key 下标（keyCount 表示没有）。直接比较字节与字符，不分配 ASCII ByteArray。 */
+    fun lowerBoundKey(prefix: String): Int {
         var lo = 0
         var hi = keyCount - 1
         var ans = keyCount
@@ -124,21 +124,55 @@ class PinyinDict(data: ByteArray) {
 
     /** 精确匹配拼音 key，返回 key 下标；找不到返回 -1。 */
     fun findKeyExact(key: String): Int {
-        val bytes = key.toByteArray(Charsets.US_ASCII)
-        val k = lowerBoundKey(bytes)
-        if (k < keyCount && keyLength(k) == bytes.size && compareKeyWithPrefix(k, bytes) == 0) return k
+        val k = lowerBoundKey(key)
+        if (k < keyCount && keyLength(k) == key.length && compareKeyWithPrefix(k, key) == 0) return k
         return -1
     }
 
     /**
-     * 查询 key 在词典中的存在状态：0=没有以该前缀开头的 key，1=有更长 key 以它开头，2=存在完全相同的 key。
-     * 供混合拼音（全拼 + 声母简拼）前缀搜索剪枝使用，不分配 entry。
+     * 在已知父前缀的 key 区间 [searchLo, searchHi) 内查 prefix 的存在状态与更窄区间。
+     * 返回打包 Long：低 2 位状态（0 无 / 1 有更长 key / 2 精确 key），位 2..21 为 lo，位 22..41 为 hi；
+     * 状态 0 时返回 0。不分配对象，供混合简拼 DFS 逐层收窄二分范围，避免每次全表二分。
      */
-    fun keyState(key: String): Int {
-        val bytes = key.toByteArray(Charsets.US_ASCII)
-        val k = lowerBoundKey(bytes)
-        if (k >= keyCount || !keyStartsWith(k, bytes)) return 0
-        return if (keyLength(k) == bytes.size) 2 else 1
+    fun prefixInfoInRange(prefix: String, searchLo: Int, searchHi: Int): Long {
+        if (prefix.isEmpty() || searchLo >= searchHi) return 0L
+        var lo = searchLo
+        var hi = searchHi - 1
+        var ans = searchHi
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (compareKeyWithPrefix(mid, prefix) >= 0) {
+                ans = mid
+                hi = mid - 1
+            } else {
+                lo = mid + 1
+            }
+        }
+        if (ans >= searchHi || !keyStartsWith(ans, prefix)) return 0L
+        val state = if (keyLength(ans) == prefix.length) 2 else 1
+        var l2 = ans
+        var h2 = searchHi - 1
+        var upper = searchHi
+        while (l2 <= h2) {
+            val mid = (l2 + h2) ushr 1
+            if (compareKeyWithPrefix(mid, prefix) > 0) {
+                upper = mid
+                h2 = mid - 1
+            } else {
+                l2 = mid + 1
+            }
+        }
+        return state.toLong() or (ans.toLong() shl LO_SHIFT) or (upper.toLong() shl HI_SHIFT)
+    }
+
+    fun prefixInfoState(info: Long): Int = (info and 3L).toInt()
+    fun prefixInfoLo(info: Long): Int = ((info ushr LO_SHIFT) and RANGE_MASK).toInt()
+    fun prefixInfoHi(info: Long): Int = ((info ushr HI_SHIFT) and RANGE_MASK).toInt()
+
+    private companion object {
+        private const val LO_SHIFT = 2
+        private const val HI_SHIFT = 22
+        private const val RANGE_MASK = 0xFFFFFL
     }
 
     fun entryStartOfKey(k: Int): Int = readInt(keyStartPos + k * 4)

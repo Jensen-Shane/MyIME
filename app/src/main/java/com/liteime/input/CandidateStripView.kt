@@ -56,7 +56,11 @@ class CandidateStripView(
         val expanded: Boolean = false,
         val capsLock: Boolean = false,
         /** 宿主不绘制预编辑（如 WPS Qt 编辑器）时，在候选卡片上方显示紧凑拼音胶囊。 */
-        val showPreedit: Boolean = false
+        val showPreedit: Boolean = false,
+        /** 预编辑胶囊内的光标位置（0..composing.length）；<0 表示默认末尾。 */
+        val composingCursor: Int = -1,
+        /** 当前页内焦点候选下标（↑/↓ 移动，空格上屏焦点候选）。 */
+        val focus: Int = 0
     )
 
     /** 卡片在视图内的位置（供服务计算扩展面板的锚点）。 */
@@ -68,6 +72,10 @@ class CandidateStripView(
     var dragEndCallback: (() -> Unit)? = null
 
     private var state = State()
+    /** 页内焦点候选；由 setFocus 单独更新，只触发重绘、不重建 State。 */
+    private var focusIndex = 0
+    /** 预编辑胶囊内的光标位置；由 setPreeditCursor 轻量更新，只在胶囊可见时重绘。 */
+    private var preeditCursor = 0
 
     private val density = resources.displayMetrics.density
     private val scaled = resources.displayMetrics.scaledDensity
@@ -240,9 +248,30 @@ class CandidateStripView(
         val newActive = newState.composing.isNotEmpty() || newState.candidates.isNotEmpty()
         val newPreedit = wrapCard && newState.showPreedit && newActive
         state = newState
+        focusIndex = newState.focus
+        preeditCursor = if (newState.composingCursor >= 0) {
+            newState.composingCursor.coerceIn(0, newState.composing.length)
+        } else {
+            newState.composing.length
+        }
         // 只有活跃/非活跃切换或预编辑胶囊出现/消失才触发重新测量；候选文字变化只重绘
         if (oldActive != newActive || oldPreedit != newPreedit) requestLayout()
         invalidate()
+    }
+
+    /** 仅更新焦点候选并重绘：不重建 State、不 requestLayout、不重排窗口，供 ↑/↓ 热路径使用。 */
+    fun setFocus(index: Int) {
+        if (focusIndex == index) return
+        focusIndex = index
+        invalidate()
+    }
+
+    /** ←/→ 组字光标轻量刷新：只在预编辑胶囊正显示时重绘，不重建 State/不重排窗口。 */
+    fun setPreeditCursor(cursor: Int) {
+        val c = cursor.coerceIn(0, state.composing.length)
+        if (c == preeditCursor) return
+        preeditCursor = c
+        if (usePreeditCapsule()) invalidate()
     }
 
     /** 切换强调色（候选蓝竖条 / 空闲中英文字）。 */
@@ -515,15 +544,17 @@ class CandidateStripView(
             hintPaint.textSize = sp(15f)
             canvas.drawText(plan.hint, hx, baseline(hintPaint, candCy), hintPaint)
         }
+        val focusSlot = if (plan.slots.isEmpty()) 0 else focusIndex.coerceIn(0, plan.slots.size - 1)
         for ((i, slot) in plan.slots.withIndex()) {
             val sx = left + slot.x
             val sr = RectF(sx + dp(1f), candTop + dp(1f), sx + slot.w - dp(1f), candBottom - dp(1f))
+            val focused = i == focusSlot
             val pressed = hitDown?.kind == K_CAND && hitDown?.index == i
             when {
                 pressed -> canvas.drawRoundRect(sr, dp(6f), dp(6f), pressedPaint)
-                i == 0 -> canvas.drawRoundRect(sr, dp(6f), dp(6f), selPaint)
+                focused -> canvas.drawRoundRect(sr, dp(6f), dp(6f), selPaint)
             }
-            if (i == 0) {
+            if (focused) {
                 val ar = RectF(sx + dp(4f), candCy - dp(8f), sx + dp(7f), candCy + dp(8f))
                 canvas.drawRoundRect(ar, dp(1.5f), dp(1.5f), accentPaint)
             }
@@ -563,6 +594,18 @@ class CandidateStripView(
         canvas.save()
         canvas.clipRect(capLeft + preeditPadH, capTop, capRight - preeditPadH, capBottom)
         canvas.drawText(text, tx, ty, preeditPaint)
+        // 仅当光标实际停在拼音中间时画细光标条；正常末尾打字保持胶囊原样，不增加视觉噪音。
+        if (preeditCursor in 0 until text.length) {
+            val prefixW = preeditPaint.measureText(text, 0, preeditCursor)
+            val minX = capLeft + preeditPadH + dp(1.5f)
+            val maxX = capRight - preeditPadH - dp(1.5f)
+            val cx = (tx + prefixW).coerceIn(minX, maxX)
+            val half = dp(1f)
+            canvas.drawRoundRect(
+                cx - half, capTop + dp(6f), cx + half, capBottom - dp(6f),
+                half, half, accentPaint
+            )
+        }
         canvas.restore()
     }
 

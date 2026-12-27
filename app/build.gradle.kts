@@ -10,8 +10,8 @@ android {
         applicationId = "com.liteime.input"
         minSdk = 36
         targetSdk = 36
-        versionCode = 19
-        versionName = "0.9.9"
+        versionCode = 23
+        versionName = "0.9.13"
     }
 
     compileOptions {

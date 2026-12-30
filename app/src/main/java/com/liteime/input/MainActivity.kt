@@ -100,6 +100,8 @@ class MainActivity : Activity() {
     private var floatingDockHint: TextView? = null
     private var opacityValueText: TextView? = null
     private var opacitySeekBar: SeekBar? = null
+    private var whitelistToggleBtn: TextView? = null
+    private var whitelistSummary: TextView? = null
 
     private val layoutButtons = LinkedHashMap<String, TextView>()
     private val accentButtons = LinkedHashMap<String, TextView>()
@@ -349,6 +351,7 @@ class MainActivity : Activity() {
         refreshPhraseCard()
         refreshClipboardCard()
         refreshUserDictCard()
+        refreshWhitelistCard()
     }
 
     override fun onPause() {
@@ -391,6 +394,8 @@ class MainActivity : Activity() {
         floatingDockHint = null
         opacityValueText = null
         opacitySeekBar = null
+        whitelistToggleBtn = null
+        whitelistSummary = null
         smartContextToggleBtn = null
         statusRows = null
         extListContainer = null
@@ -430,6 +435,7 @@ class MainActivity : Activity() {
             addCard(leftCol, buildAppearanceCard(), 16)
             addCard(leftCol, buildOverlayCard(), 16)
             addCard(leftCol, buildInputOptionsCard(), 16)
+            addCard(leftCol, buildWhitelistCard(), 16)
             addCard(leftCol, buildFuzzyCard(), 16)
             addCard(leftCol, buildBackupCard(), 16)
 
@@ -451,6 +457,7 @@ class MainActivity : Activity() {
             addCard(contentRoot, buildAppearanceCard(), 16)
             addCard(contentRoot, buildOverlayCard(), 16)
             addCard(contentRoot, buildInputOptionsCard(), 16)
+            addCard(contentRoot, buildWhitelistCard(), 16)
             addCard(contentRoot, buildFuzzyCard(), 16)
             addCard(contentRoot, buildExtCard(), 16)
             addCard(contentRoot, buildPhraseCard(), 16)
@@ -521,6 +528,7 @@ class MainActivity : Activity() {
         refreshPhraseCard()
         refreshClipboardCard()
         refreshUserDictCard()
+        refreshWhitelistCard()
         scrollView.requestApplyInsets()
     }
 
@@ -872,6 +880,109 @@ class MainActivity : Activity() {
 
     private fun refreshPunctuationToggle() {
         punctToggleBtn?.let { styleToggle(it, chinesePunct) }
+    }
+
+    // ---------------- 应用白名单（0.9.14） ----------------
+
+    private fun buildWhitelistCard(): View {
+        val card = makeCard()
+        card.addView(cardTitle("应用白名单"))
+        card.addView(cardDesc("名单内的应用不调用轻输入的中文输入：不组字、不弹候选窗、不拦截外接键盘，把输入交给应用自身或容器里的输入法（如小小容器的 fcitx、Droidmony 的鸿蒙输入法）。名单外的普通应用保持原样。"))
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(64)
+            setPadding(dp(4), dp(10), dp(4), dp(4))
+        }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(textView("启用应用白名单", 14.5f, cText, true))
+        col.addView(
+            textView("关闭后所有应用都按普通方式使用轻输入，名单保留不丢失", 12.5f, cSub).apply { setLineSpacing(0f, 1.12f) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(2) }
+        )
+        row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(10) })
+        whitelistToggleBtn = TextView(this).apply {
+            textSize = 13f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            minWidth = dp(68)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { toggleWhitelistEnabled() }
+        }
+        row.addView(whitelistToggleBtn)
+        card.addView(row)
+
+        val btn = TextView(this).apply {
+            text = "管理应用白名单"
+            textSize = 14f
+            setTextColor(cOnPrimaryContainer)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            isClickable = true
+            isFocusable = true
+            background = rippleRounded(cPrimaryContainer, dp(14), dp(1), cPrimaryBorder)
+            setOnClickListener { showWhitelistDialog() }
+        }
+        card.addView(
+            btn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply { topMargin = dp(14) }
+        )
+        whitelistSummary = textView("", 13f, cSub).apply {
+            setLineSpacing(0f, 1.12f)
+            setPadding(dp(4), dp(12), dp(4), 0)
+        }
+        card.addView(whitelistSummary, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        return card
+    }
+
+    private fun toggleWhitelistEnabled() {
+        val next = !prefs.getBoolean(AppWhitelistStore.KEY_ENABLED, true)
+        AppWhitelistStore.setEnabled(prefs, next)
+        refreshWhitelistCard()
+    }
+
+    private fun refreshWhitelistCard() {
+        val enabled = prefs.getBoolean(AppWhitelistStore.KEY_ENABLED, true)
+        whitelistToggleBtn?.let { styleToggle(it, enabled) }
+        val pkgs = AppWhitelistStore.packages(prefs)
+        val rawOff = AppWhitelistStore.rawOff(prefs)
+        whitelistSummary?.text = when {
+            !enabled && pkgs.isEmpty() -> "总开关已关闭，还没有添加应用；开启后可添加小小容器、Droidmony 等应用。"
+            !enabled -> "总开关已关闭，名单里的 ${pkgs.size} 个应用暂不生效；重新开启即可恢复。"
+            pkgs.isEmpty() -> "还没有添加应用。点上方按钮选择不调用系统轻输入的应用（仅列出带桌面入口的应用，不申请额外权限）。"
+            else -> {
+                val rawOn = pkgs.count { !rawOff.contains(it) }
+                "已添加 ${pkgs.size} 个应用（其中 $rawOn 个显示英文按键键盘），仅本机保存；配置立即生效。"
+            }
+        }
+    }
+
+    private fun showWhitelistDialog() {
+        AppWhitelistUi(
+            this,
+            prefs,
+            AppWhitelistUi.Palette(
+                dialogTheme = dialogTheme(),
+                text = cText,
+                sub = cSub,
+                muted = cMuted,
+                surface = cSurface,
+                tonal = cSurfaceTonal,
+                outline = cOutline,
+                primary = cPrimary,
+                primaryContainer = cPrimaryContainer,
+                onPrimaryContainer = cOnPrimaryContainer,
+                primaryBorder = cPrimaryBorder,
+                warnBg = cChipWarnBg,
+                warnFg = cChipWarnFg,
+                warnBorder = cChipWarnBorder,
+                okBg = cChipOkBg,
+                okFg = cChipOkFg
+            )
+        ) { refreshWhitelistCard() }.showManage()
     }
 
     private fun buildUserDictCard(): View {

@@ -52,7 +52,9 @@ class SoftKeyboardView(
         val symbols: Boolean = false,
         val split: Boolean = false,
         /** 中文标点开关（Ctrl+. 或设置页切换后，软键盘标点标签同步）。 */
-        val chinesePunct: Boolean = true
+        val chinesePunct: Boolean = true,
+        /** 白名单应用的英文直通键盘：只显示字母/数字和基础功能键，按键发送原始键码。 */
+        val rawMode: Boolean = false
     )
 
     companion object {
@@ -176,7 +178,9 @@ class SoftKeyboardView(
 
     fun setState(newState: State) {
         if (newState == state) return
-        val structureChanged = newState.symbols != state.symbols || newState.split != state.split
+        val structureChanged = newState.symbols != state.symbols ||
+            newState.split != state.split ||
+            newState.rawMode != state.rawMode
         state = newState
         if (structureChanged) {
             dirty = true
@@ -219,7 +223,7 @@ class SoftKeyboardView(
         placed.clear()
         pressed = null
         if (width <= 0 || height <= 0) return
-        if (state.symbols) layoutSymbols() else if (state.split) layoutSplit() else layoutMerged()
+        if (state.rawMode) layoutRaw() else if (state.symbols) layoutSymbols() else if (state.split) layoutSplit() else layoutMerged()
     }
 
     private fun placeRow(row: List<KKey>, x0: Float, w: Float, y: Float, h: Float, cols: Int) {
@@ -298,6 +302,44 @@ class SoftKeyboardView(
         }
     }
 
+    /** 白名单英文按键键盘：数字行 + QWERTY + 空格/回车/退格，共 5 行，始终整块显示。 */
+    private fun layoutRaw() {
+        val blockW = min(width - mergedSide * 2f, mergedMaxW)
+        if (blockW <= 0f) return
+        val x0 = (width - blockW) / 2f
+        val top = max(dp(PAD_TOP_DP), mergedPadTop)
+        val bottom = max(dp(PAD_BOTTOM_DP), mergedPadBottom)
+        val rowH = (height - top - bottom - dp(ROW_GAP_DP) * 4f) / 5f
+        val y0 = top
+        val step = rowH + dp(ROW_GAP_DP)
+        val rows = listOf(
+            listOf(
+                kSym("1"), kSym("2"), kSym("3"), kSym("4"), kSym("5"),
+                kSym("6"), kSym("7"), kSym("8"), kSym("9"), kSym("0")
+            ),
+            listOf(
+                kLetter('q'), kLetter('w'), kLetter('e'), kLetter('r'), kLetter('t'),
+                kLetter('y'), kLetter('u'), kLetter('i'), kLetter('o'), kLetter('p')
+            ),
+            listOf(
+                kNone(0.5f),
+                kLetter('a'), kLetter('s'), kLetter('d'), kLetter('f'), kLetter('g'),
+                kLetter('h'), kLetter('j'), kLetter('k'), kLetter('l'),
+                kNone(0.5f)
+            ),
+            listOf(
+                kShift(1.5f), kLetter('z'), kLetter('x'), kLetter('c'), kLetter('v'),
+                kLetter('b'), kLetter('n'), kLetter('m'), kBack(1.5f)
+            ),
+            listOf(
+                kHide(1f), kSym(",", 1.25f), kSpace(4.5f), kSym(".", 1.25f), kEnter(2f)
+            )
+        )
+        for (r in 0 until 5) {
+            placeRow(rows[r], x0, blockW, y0 + r * step, rowH, 10)
+        }
+    }
+
     private fun layoutSymbols() {
         val blockW = min(width - mergedSide * 2f, mergedMaxW)
         if (blockW <= 0f) return
@@ -363,7 +405,7 @@ class SoftKeyboardView(
 
         when (k.type) {
             T_LETTER -> {
-                label = if (!state.chineseMode && state.shift) k.value.uppercase() else k.value
+                label = if ((state.rawMode || !state.chineseMode) && state.shift) k.value.uppercase() else k.value
                 textSize = 22f
                 if (isPressed) bg = cKeyPressed
             }

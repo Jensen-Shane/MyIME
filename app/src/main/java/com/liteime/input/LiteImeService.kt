@@ -129,6 +129,19 @@ class LiteImeService : InputMethodService() {
     private var hostKey: String = "unknown|0"
     private var hostInputType = 0
     private var hostProfile = HostCompat.Profile()
+    // ---- 0.9.14：应用输入法白名单（只在宿主切换 / 设置变化时更新，按键与候选路径只读布尔） ----
+    private var whitelistSnapshot = WhitelistSnapshot()
+    private var hostPkg: String = ""
+    private var whitelistHost = false
+    private var whitelistRawKeyboard = false
+    private val whitelistPrefListener = SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
+        if (key == null || key == AppWhitelistStore.KEY_ENABLED ||
+            key == AppWhitelistStore.KEY_PACKAGES || key == AppWhitelistStore.KEY_RAW_OFF
+        ) {
+            whitelistSnapshot = AppWhitelistStore.snapshot(sp)
+            onWhitelistSettingsChanged()
+        }
+    }
     /** 本次输入会话内已确认宿主不上报 CursorAnchorInfo：后续按键直接稳定兜底，不再等 90ms。 */
     private var hostAnchorAbsentThisInput = false
     /** 同一次组字内只增不减的候选条宽度（px），换新组字时清零。 */
@@ -386,34 +399,53 @@ class LiteImeService : InputMethodService() {
 
     private val keyListener = object : SoftKeyboardView.Listener {
         override fun onLetter(c: Char) {
+            if (rawKeyboardActive()) {
+                sendRawLetter(c)
+                return
+            }
             collapsePanel()
             softLetter(c)
         }
         override fun onShiftTap() = softShiftTap()
         override fun onShiftLong() = softShiftLong()
         override fun onBackspace() {
+            if (rawKeyboardActive()) {
+                sendRawKey(KeyEvent.KEYCODE_DEL)
+                return
+            }
             collapsePanel()
             softBackspace()
         }
         override fun onEnter() {
+            if (rawKeyboardActive()) {
+                sendRawKey(KeyEvent.KEYCODE_ENTER)
+                return
+            }
             collapsePanel()
             softEnter()
         }
         override fun onSpace() {
+            if (rawKeyboardActive()) {
+                sendRawKey(KeyEvent.KEYCODE_SPACE)
+                return
+            }
             collapsePanel()
             softSpace()
         }
         override fun onMode() {
+            if (rawKeyboardActive()) return
             collapsePanel()
             toggleMode()
         }
         override fun onOpenSymbols() {
+            if (rawKeyboardActive()) return
             collapsePanel()
             keyboardLayer = LAYER_SYMBOLS
             shiftOn = false
             refreshSoftKeyboard()
         }
         override fun onBackToLetters() {
+            if (rawKeyboardActive()) return
             collapsePanel()
             keyboardLayer = LAYER_LETTERS
             refreshSoftKeyboard()
@@ -423,10 +455,15 @@ class LiteImeService : InputMethodService() {
             hideSoftKeyboard()
         }
         override fun onPunct(kind: Int) {
+            if (rawKeyboardActive()) return
             collapsePanel()
             softPunct(kind)
         }
         override fun onSymbol(text: String) {
+            if (rawKeyboardActive()) {
+                sendRawSymbol(text)
+                return
+            }
             collapsePanel()
             softSymbol(text)
         }
@@ -441,6 +478,8 @@ class LiteImeService : InputMethodService() {
         Log.i(TAG, "onCreate inst=$inst")
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         hostCompat = HostCompat(prefs!!)
+        whitelistSnapshot = AppWhitelistStore.snapshot(prefs!!)
+        prefs?.registerOnSharedPreferenceChangeListener(whitelistPrefListener)
         chineseMode = prefs?.getBoolean(KEY_CHINESE, true) ?: true
         fullWidth = prefs?.getBoolean(KEY_FULL_WIDTH, false) ?: false
         active = this
@@ -505,6 +544,10 @@ class LiteImeService : InputMethodService() {
         caretWindow?.release()
         panelWindow?.hide()
         unregisterClipboardListener()
+        try {
+            prefs?.unregisterOnSharedPreferenceChangeListener(whitelistPrefListener)
+        } catch (_: Throwable) {
+        }
         workerThread?.quitSafely()
         workerThread = null
         candidateHandler = null
@@ -596,6 +639,88 @@ class LiteImeService : InputMethodService() {
         if (!isSmartContextEnabled()) lastContextKey = null
         Log.i(TAG, "input options -> fuzzy=${cfg.signature} smartCtx=${isSmartContextEnabled()}")
         if (raw.isNotEmpty()) recompute(resetPage = true) else renderBar()
+    }
+
+    // ---------------- 0.9.14：应用白名单（直通模式） ----------------
+
+    private fun rawKeyboardActive(): Boolean = whitelistHost && whitelistRawKeyboard
+
+    /** 清掉可能残留的组字/候选/悬浮窗，白名单应用内不显示轻输入的任何输入界面。 */
+    private fun releaseWhitelistState() {
+        collapsePanel()
+        if (raw.isNotEmpty() || candidates.isNotEmpty() || composing) clearState()
+        hideAllOverlays()
+        usingOverlay = false
+        barWindowShown = false
+        try {
+            setCandidatesViewShown(false)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 设置页改白名单后由 SharedPreferences 监听触发：只在主线程重算当前宿主的直通状态。 */
+    private fun onWhitelistSettingsChanged() {
+        val newHost = whitelistSnapshot.isWhitelisted(hostPkg)
+        val newRaw = whitelistSnapshot.showRawKeyboard(hostPkg)
+        if (newHost == whitelistHost && newRaw == whitelistRawKeyboard) return
+        whitelistHost = newHost
+        whitelistRawKeyboard = newRaw
+        Log.i(TAG, "whitelist setting changed -> pkg=$hostPkg host=$newHost rawKb=$newRaw")
+        if (newHost) {
+            releaseWhitelistState()
+        } else if (inputActive) {
+            requestCursorMonitor()
+        }
+        refreshSoftKeyboard()
+        if (inputActive) updateBarVisibility()
+        if (newHost && !newRaw && (softShown || isInputViewShown || forceShowSoft)) {
+            hideSoftKeyboard()
+        }
+    }
+
+    private fun sendRawKeyEvent(action: Int, keyCode: Int, metaState: Int = 0) {
+        val ic = currentInputConnection ?: return
+        val now = SystemClock.uptimeMillis()
+        try {
+            ic.sendKeyEvent(KeyEvent(now, now, action, keyCode, 0, metaState))
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 白名单英文按键键盘：只发原始 Android 键码，不走 commitText / 组字。 */
+    private fun sendRawKey(keyCode: Int, upper: Boolean = false) {
+        if (upper) {
+            val meta = KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+            sendRawKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, meta)
+            sendRawKeyEvent(KeyEvent.ACTION_DOWN, keyCode, meta)
+            sendRawKeyEvent(KeyEvent.ACTION_UP, keyCode, meta)
+            sendRawKeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SHIFT_LEFT, 0)
+        } else {
+            sendRawKeyEvent(KeyEvent.ACTION_DOWN, keyCode)
+            sendRawKeyEvent(KeyEvent.ACTION_UP, keyCode)
+        }
+    }
+
+    private fun sendRawLetter(c: Char) {
+        val lower = c.lowercaseChar()
+        if (lower !in 'a'..'z') return
+        val upper = shiftOn || capsLock
+        sendRawKey(KeyEvent.KEYCODE_A + (lower - 'a'), upper)
+        if (shiftOn && !capsLock) {
+            shiftOn = false
+            refreshSoftKeyboard()
+        }
+    }
+
+    private fun sendRawSymbol(text: String) {
+        val code = when {
+            text.length == 1 && text[0] in '0'..'9' -> KeyEvent.KEYCODE_0 + (text[0] - '0')
+            text == "," -> KeyEvent.KEYCODE_COMMA
+            text == "." -> KeyEvent.KEYCODE_PERIOD
+            text == "/" -> KeyEvent.KEYCODE_SLASH
+            else -> -1
+        }
+        if (code >= 0) sendRawKey(code)
     }
 
     /** 设置页调整悬浮窗位置 / 不透明度后调用。 */
@@ -819,9 +944,16 @@ class LiteImeService : InputMethodService() {
         }
     }
 
-    /** 把服务里的键盘状态同步给 SoftKeyboardView；符号层多一行，同步调整输入视图高度。 */
+    /** 把服务里的键盘状态同步给 SoftKeyboardView；符号层/白名单英文键盘多一行，同步调整输入视图高度。 */
     private fun refreshSoftKeyboard() {
         val kb = keyboardView ?: return
+        // 白名单内不显示候选条；未开启「英文按键键盘」时整个英文键盘也隐藏，不占位。
+        keyboardStrip?.let { strip ->
+            val vis = if (whitelistHost) View.GONE else View.VISIBLE
+            if (strip.visibility != vis) strip.visibility = vis
+        }
+        val kbVis = if (whitelistHost && !whitelistRawKeyboard) View.GONE else View.VISIBLE
+        if (kb.visibility != kbVis) kb.visibility = kbVis
         kb.setState(
             SoftKeyboardView.State(
                 chineseMode = chineseMode,
@@ -829,10 +961,11 @@ class LiteImeService : InputMethodService() {
                 capsLock = capsLock,
                 symbols = keyboardLayer == LAYER_SYMBOLS,
                 split = resolveSplitLayout(),
-                chinesePunct = isChinesePunctuationEnabled()
+                chinesePunct = isChinesePunctuationEnabled(),
+                rawMode = whitelistHost
             )
         )
-        val rows = if (keyboardLayer == LAYER_SYMBOLS) 5 else 4
+        val rows = if (whitelistHost || keyboardLayer == LAYER_SYMBOLS) 5 else 4
         val targetH = dp(SoftKeyboardView.contentHeightDp(rows))
         val lp = kb.layoutParams
         if (lp != null && lp.height != targetH) {
@@ -843,6 +976,8 @@ class LiteImeService : InputMethodService() {
     }
 
     override fun onEvaluateInputViewShown(): Boolean {
+        // 白名单应用关闭「英文按键键盘」时不主动显示任何软键盘，让容器/应用自己的键盘接管。
+        if (whitelistHost && !whitelistRawKeyboard) return false
         return forceShowSoft || super.onEvaluateInputViewShown()
     }
 
@@ -917,6 +1052,19 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun updateBarVisibilityInner() {
+        // 白名单应用：不显示任何轻输入悬浮窗/候选条，软键盘只可能是无候选的英文按键键盘。
+        if (whitelistHost) {
+            collapsePanel()
+            usingOverlay = false
+            barWindowShown = false
+            hideAllOverlays()
+            try {
+                setCandidatesViewShown(false)
+            } catch (_: Throwable) {
+            }
+            if (softShown || isInputViewShown) refreshSoftKeyboard()
+            return
+        }
         // 软键盘正在显示：候选条嵌在键盘顶部，隐藏悬浮标签/候选窗和框架 candidates view
         if (softShown || isInputViewShown) {
             collapsePanel()
@@ -1004,6 +1152,11 @@ class LiteImeService : InputMethodService() {
      *  - 无悬浮窗权限：回退框架 candidates view
      */
     private fun renderBar() {
+        // 白名单内没有候选/预编辑可画，直接跳过整条渲染路径，避免任何悬浮窗被重新显示。
+        if (whitelistHost) {
+            keyboardStrip?.visibility = View.GONE
+            return
+        }
         val r = raw.toString()
         // 状态机守卫：候选还没对上当前 raw 时保持上一帧完整候选条，绝不先渲染旧候选/空候选再刷新，
         // 避免每键出现「旧宽度/旧候选 → 新宽度/新候选」两阶段变化和窗口闪烁。
@@ -1070,6 +1223,7 @@ class LiteImeService : InputMethodService() {
     // ---------------- 光标锚点 → 候选窗位置 ----------------
 
     private fun requestCursorMonitor() {
+        if (whitelistHost) return
         try {
             currentInputConnection?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_MONITOR)
             cursorMonitorRequested = true
@@ -1114,6 +1268,7 @@ class LiteImeService : InputMethodService() {
         hostSelEnd = newSelEnd
         hostCompStart = candidatesStart
         hostCompEnd = candidatesEnd
+        if (whitelistHost) return
         // 我们在批量编辑事务内部（setComposingText / commitText / endBatchEdit）触发的同步回调：
         // 统一等事务结束后的状态机渲染，避免宿主中途回调把旧 raw/旧候选重新显示出来。
         if (hostMutationDepth > 0) return
@@ -1136,6 +1291,7 @@ class LiteImeService : InputMethodService() {
 
     override fun onUpdateCursorAnchorInfo(cursorAnchorInfo: CursorAnchorInfo?) {
         super.onUpdateCursorAnchorInfo(cursorAnchorInfo)
+        if (whitelistHost) return
         if (cursorAnchorInfo == null) return
         val ta = parseTextAnchor(cursorAnchorInfo) ?: return
         val old = textAnchor
@@ -1574,7 +1730,21 @@ class LiteImeService : InputMethodService() {
         val itype = info?.inputType ?: 0
         val newKey = hostCompat?.keyOf(pkg, itype) ?: "$pkg|$itype"
         val sameHost = inputActive && newKey == hostKey
+        // 宿主变化时才查一次包名（读缓存快照，不查 PackageManager），之后按键/候选路径只读布尔。
+        hostPkg = pkg.orEmpty()
+        whitelistHost = whitelistSnapshot.isWhitelisted(pkg)
+        whitelistRawKeyboard = whitelistSnapshot.showRawKeyboard(pkg)
         if (sameHost) {
+            if (whitelistHost) {
+                releaseWhitelistState()
+                keyboardLayer = LAYER_LETTERS
+                shiftOn = false
+                capsLock = false
+                refreshSoftKeyboard()
+                updateBarVisibility()
+                Log.i(TAG, "onStartInput same-host whitelist restarting=$restarting pkg=$pkg")
+                return
+            }
             // 同一输入框 restart（部分宿主每次提交/重绘都会触发）：保留候选窗、锚点与宿主兼容档案，
             // 只清掉已经失效的组字草稿；绝不在这里 hide/remove/re-add 悬浮窗，避免输入时反复闪烁。
             collapsePanel()
@@ -1636,15 +1806,19 @@ class LiteImeService : InputMethodService() {
         clearState()
         openDoubleQuote = true
         openSingleQuote = true
+        if (whitelistHost) releaseWhitelistState()
         refreshSoftKeyboard()
         updateBarVisibility()
-        requestCursorMonitor()
-        Log.i(TAG, "onStartInput inst=$inst pkg=$pkg type=0x${itype.toString(16)} restarting=$restarting hw=${isHardwareKeyboardActive()} hostKey=$hostKey preeditInHost=${hostProfile.preeditInHost} anchor=${hostProfile.cursorAnchor} known=${hostProfile.known}")
+        if (!whitelistHost) requestCursorMonitor()
+        Log.i(TAG, "onStartInput inst=$inst pkg=$pkg type=0x${itype.toString(16)} restarting=$restarting hw=${isHardwareKeyboardActive()} hostKey=$hostKey whitelist=$whitelistHost rawKb=$whitelistRawKeyboard preeditInHost=${hostProfile.preeditInHost} anchor=${hostProfile.cursorAnchor} known=${hostProfile.known}")
     }
 
     override fun onFinishInput() {
         super.onFinishInput()
         collapsePanel()
+        whitelistHost = false
+        whitelistRawKeyboard = false
+        hostPkg = ""
         inputActive = false
         pendingSoftShow = false
         forceShowSoft = false
@@ -2423,6 +2597,10 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softLetter(c: Char) {
+        if (rawKeyboardActive()) {
+            sendRawLetter(c)
+            return
+        }
         val upper = shiftOn || capsLock
         if (engine == null || !chineseMode) {
             commitLiteral(if (upper) c.uppercaseChar().toString() else c.toString())
@@ -2477,6 +2655,10 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softBackspace() {
+        if (rawKeyboardActive()) {
+            sendRawKey(KeyEvent.KEYCODE_DEL)
+            return
+        }
         if (composing) {
             backspaceInComposition()
         } else {
@@ -2485,6 +2667,10 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softSpace() {
+        if (rawKeyboardActive()) {
+            sendRawKey(KeyEvent.KEYCODE_SPACE)
+            return
+        }
         if (composing) {
             commitFocusedAndFlush()
         } else {
@@ -2493,6 +2679,10 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softEnter() {
+        if (rawKeyboardActive()) {
+            sendRawKey(KeyEvent.KEYCODE_ENTER)
+            return
+        }
         if (composing) {
             commitRawText()
             return
@@ -2507,6 +2697,16 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softPunct(kind: Int) {
+        if (rawKeyboardActive()) {
+            sendRawSymbol(
+                when (kind) {
+                    SoftKeyboardView.PUNCT_COMMA -> ","
+                    SoftKeyboardView.PUNCT_PERIOD -> "."
+                    else -> "/"
+                }
+            )
+            return
+        }
         val cn = chineseMode && isChinesePunctuationEnabled()
         val text = when (kind) {
             SoftKeyboardView.PUNCT_COMMA -> if (cn) "，" else ","
@@ -2518,6 +2718,10 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softSymbol(text: String) {
+        if (rawKeyboardActive()) {
+            sendRawSymbol(text)
+            return
+        }
         commitFocusedAndFlush()
         commitPlain(text)
     }
@@ -2525,6 +2729,13 @@ class LiteImeService : InputMethodService() {
     // ---------------- 硬件按键 ----------------
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        // 白名单应用：外接键盘全部放行，不组字、不弹候选、不消费按键（含 Shift/Caps/Ctrl 组合键）。
+        if (whitelistHost) {
+            if (inputActive && (barWindowShown || raw.isNotEmpty() || candidates.isNotEmpty() || panelExpanded || composing)) {
+                releaseWhitelistState()
+            }
+            return false
+        }
         // 候选条窗口被系统隐藏过（例如按了返回键）时，下一次按键先把它恢复出来
         if (inputActive && !barWindowShown) {
             try {
@@ -2759,6 +2970,7 @@ class LiteImeService : InputMethodService() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (whitelistHost) return false
         if (keyCode == KeyEvent.KEYCODE_CAPS_LOCK) return true
         if (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT) {
             if (shiftDownAlone && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {

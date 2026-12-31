@@ -988,7 +988,7 @@ class MainActivity : Activity() {
     private fun buildUserDictCard(): View {
         val card = makeCard()
         card.addView(cardTitle("用户词库与学习记录"))
-        card.addView(cardDesc("轻输入只在本机自动记住常选的词、简拼、整句/长短语和上下文搭配，让常用候选越打越靠前；不联网、不上传。可以在这里查看、删除某一条或清空全部。"))
+        card.addView(cardDesc("轻输入只在本机自动记住常选的词、简拼、整句/长短语和上下文搭配，让常用候选越打越靠前，并在完整选词后短暂联想下一词；不联网、不上传。可以在这里查看、删除某一条或清空全部。"))
         val smartRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -998,7 +998,7 @@ class MainActivity : Activity() {
         val smartCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         smartCol.addView(textView("上下文搭配联想", 14.5f, cText, true))
         smartCol.addView(
-            textView("记住常连着打的词，根据前一个词把更可能的候选提前（纯本地统计）", 12.5f, cSub).apply {
+            textView("记住常连着打的词，根据前一个词把更可能的候选提前，并在完整中文选词后短暂联想下一词（纯本地统计；轻点建议上屏）", 12.5f, cSub).apply {
                 setLineSpacing(0f, 1.12f)
             },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(2) }
@@ -1315,15 +1315,16 @@ class MainActivity : Activity() {
         card.addView(cardTitle("使用小提示"))
         val tips = listOf(
             "空闲时默认是右下角小标签（可在「悬浮小标签」里换位置、调不透明度，或按住左侧六点拖动，松手自动记住）；开始打字后，候选条会单独出现在输入框附近。",
-            "每页固定 7 个候选：数字 1–7 选词、↑/↓ 移动候选焦点、空格上屏焦点候选，←/→ 在拼音内移动光标，PageUp/PageDown（或 -/=）翻页，8/9 留空不选；右侧可翻页、收藏首选、展开面板。",
+            "每页固定 7 个候选：数字 1–7 选词、↑/↓ 移动候选焦点、空格上屏焦点候选，←/→ 在拼音内移动光标，PageUp/PageDown（或 -/=）翻页，8/9 留空不选；右侧可翻页、收藏首选、展开面板；长按候选或鼠标右键可置顶、删除（屏蔽）或复制，已删除候选可在设置页恢复。",
             "候选在后台线程计算并带缓存，快速连打只渲染最后一次结果；候选条参考微软拼音：短输入紧凑，长句给出「完整整句 + 短前缀/常用词」并按内容略加宽，不缩字号也不省略长词。",
             "Shift 单击或点「中/英」切换语言：组字中切换时已打的拼音原样作为英文上屏，不再选首选中文；组字中按 Shift+字母或 Caps Lock 打大写英文也同样原样上屏拼音。",
             "大写锁定：外接键盘按 Caps Lock；软键盘双击或长按 Shift 锁定，标签会显示「A 大写」；Enter 原样上屏拼音，Esc 取消组字。",
-            "点候选条右侧 ⌄ 打开扩展栏：常用 / 常用语 / 剪贴板 / 符号 / 表情；常用语与剪贴板点选后上屏并收起，符号和表情可连续点选。",
+            "点候选条右侧 ⌄ 打开扩展栏：常用 / 常用语 / 剪贴板 / 符号 / 表情 / 候选；打字时展开默认进入「候选」网格（4 列 × 5 行，每页 20 个，可上一页/下一页，点击直接上屏），空闲时默认打开常用页；常用语与剪贴板点选后上屏并收起，符号和表情可连续点选。",
             "模糊音、扩展词库、常用语都在本页设置；扩展词库可导入示例交通工程词包，也可以从文件导入自己的小词包。",
             "外观可跟随系统深浅色，也可固定浅色或深色；切换后设置页、候选条、扩展面板和软键盘会一起变化。",
             "「输入选项」可关闭中文标点：关闭后中文模式里外接键盘和软键盘都输出英文半角 , . ? !，写代码或公式时更方便；中文模式下按 Ctrl+. 也能随时切换（软键盘标点标签同步）。",
-            "「用户词库与学习记录」可查看、删除单条学习词条或上下文搭配、清空全部，也可关闭上下文搭配联想；「备份与恢复」可打包设置、常用语、用户词库、上下文搭配、剪贴板和扩展词库。",
+            "「用户词库与学习记录」可查看、删除单条学习词条或上下文搭配、恢复已删除（屏蔽）候选、清空全部，也可关闭上下文搭配联想；密码或无痕输入框会自动暂停学习；「备份与恢复」可打包设置、常用语、用户词库、上下文搭配、剪贴板和扩展词库。",
+            "完整选词上屏后，候选条位置会按本机上下文搭配短暂显示「下一词」建议（最多 6 条、约 6 秒后自动收起）；只用鼠标或触屏轻点建议可上屏，不占用数字键、空格或方向键。继续打字、移动光标或切换中英即收起；由「上下文搭配联想」开关控制，密码/无痕输入不显示。",
             "Ctrl+C / Ctrl+X 复制的文字会记入本机剪贴板，Ctrl+V 由轻输入直接粘贴；Ctrl+Shift+空格 可临时呼出或收起软键盘；Shift+空格 切换全角/半角。"
         )
         for (t in tips) {
@@ -1900,13 +1901,14 @@ class MainActivity : Activity() {
         val wc = userDict.wordCount()
         val pc = userDict.preferredCount()
         val cc = if (::contextModel.isInitialized) contextModel.countPairs() else 0
-        userDictSummary?.text = if (wc + pc + cc == 0) {
+        val bc = userDict.blockedCount()
+        userDictSummary?.text = if (wc + pc + cc + bc == 0) {
             "还没有学习记录，正常打字选词后会自动出现"
         } else {
-            "已记住 $wc 个词 · $pc 条首选记忆 · $cc 条上下文搭配（仅本机）"
+            "已记住 $wc 个词 · $pc 条首选记忆 · $cc 条上下文搭配 · $bc 个已删除候选（仅本机）"
         }
         userDictClearBtn?.let { b ->
-            val canClear = wc + pc + cc > 0
+            val canClear = wc + pc + cc + bc > 0
             b.alpha = if (canClear) 1f else 0.4f
             b.isEnabled = canClear
             b.isClickable = canClear
@@ -1924,7 +1926,7 @@ class MainActivity : Activity() {
     private fun confirmClearUserDict(onCleared: (() -> Unit)? = null) {
         AlertDialog.Builder(this, dialogTheme())
             .setTitle("清空用户词库")
-            .setMessage("将清空所有自造词、调频记录、首选记忆和上下文搭配；常用语、扩展词库和各项设置不受影响。是否继续？")
+            .setMessage("将清空所有自造词、调频记录、首选记忆、已删除候选（屏蔽列表）和上下文搭配；常用语、扩展词库和各项设置不受影响。是否继续？")
             .setNegativeButton("取消", null)
             .setPositiveButton("清空") { _, _ ->
                 // 先落盘并停掉服务端防抖写盘，避免旧数据在清空后回写
@@ -1974,11 +1976,12 @@ class MainActivity : Activity() {
             val preferred = userDict.snapshotPreferred()
             val pairs = contextModel.snapshot(120)
             val pairCount = contextModel.countPairs()
-            val total = words.size + preferred.size + pairCount
+            val blocked = userDict.snapshotBlocked()
+            val total = words.size + preferred.size + pairCount + blocked.size
             summary.text = if (total == 0) {
                 "还没有学习记录。正常打字并选词后，轻输入会记住常用词、首选、长短语和上下文搭配。"
             } else {
-                "共 ${words.size} 个词、${preferred.size} 条首选记忆、$pairCount 条上下文搭配；删除后立即生效，只影响本机。"
+                "共 ${words.size} 个词、${preferred.size} 条首选记忆、$pairCount 条上下文搭配、${blocked.size} 个已删除候选；删除或恢复后立即生效，只影响本机。"
             }
             neutral.isEnabled = total > 0
             neutral.alpha = if (total > 0) 1f else 0.4f
@@ -1987,7 +1990,7 @@ class MainActivity : Activity() {
                 listScroll.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 return
             }
-            val shownRows = min(120, words.size) + min(120, preferred.size) + min(60, pairs.size)
+            val shownRows = min(120, words.size) + min(120, preferred.size) + min(60, pairs.size) + min(120, blocked.size)
             val wanted = dp(70 + shownRows * 58)
             listScroll.layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2070,6 +2073,43 @@ class MainActivity : Activity() {
                 if (preferred.size > 120) {
                     listBox.addView(
                         textView("还有 ${preferred.size - 120} 条未显示，可以删除前面的词条或清空全部。", 12f, cMuted).apply {
+                            setPadding(dp(14), dp(8), dp(14), dp(2))
+                        }
+                    )
+                }
+            }
+            if (blocked.isNotEmpty()) {
+                addSectionHeader("已删除候选（${blocked.size}）")
+                for ((key, word) in blocked.take(120)) {
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(52)
+                        setPadding(dp(10), dp(6), dp(6), dp(6))
+                        background = rounded(cSurfaceTonal, dp(12), dp(1), cOutline)
+                    }
+                    val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                    col.addView(textView(word, 14.5f, cText, true))
+                    col.addView(textView("输入 $key 时不再出现（屏蔽）", 12f, cSub))
+                    row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+                    val restore = pillButton("恢复", cChipInfoBg, cChipInfoFg, cOutline)
+                    restore.setOnClickListener {
+                        if (userDict.removeBlocked(word, key)) {
+                            afterUserDictChanged()
+                            refreshList()
+                        }
+                    }
+                    row.addView(restore)
+                    listBox.addView(
+                        row,
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            setMargins(dp(10), dp(4), dp(10), 0)
+                        }
+                    )
+                }
+                if (blocked.size > 120) {
+                    listBox.addView(
+                        textView("还有 ${blocked.size - 120} 条未显示，可以恢复前面的候选或清空全部。", 12f, cMuted).apply {
                             setPadding(dp(14), dp(8), dp(14), dp(2))
                         }
                     )

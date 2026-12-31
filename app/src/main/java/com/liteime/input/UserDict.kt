@@ -20,6 +20,8 @@ class UserDict(private val file: File) {
 
     private val byKey = HashMap<String, LinkedHashMap<String, UWord>>()
     private val preferredMap = HashMap<String, String>()
+    /** key（候选完整拼音）→ 用户在该拼音下手动屏蔽（删除）的候选词，最多 [MAX_BLOCKED] 条。 */
+    private val blocked = HashMap<String, LinkedHashSet<String>>()
 
     private val ioExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "LiteUserDictIO").apply { isDaemon = true }
@@ -38,6 +40,7 @@ class UserDict(private val file: File) {
         cancelScheduledSaveLocked()
         byKey.clear()
         preferredMap.clear()
+        blocked.clear()
         if (file.exists()) {
             try {
                 file.forEachLine(Charsets.UTF_8) { line ->
@@ -47,6 +50,8 @@ class UserDict(private val file: File) {
                         if (c > 0) put(p[1], p[2], c)
                     } else if (p.size == 3 && p[0] == "P") {
                         if (p[1].isNotEmpty() && p[2].isNotEmpty()) preferredMap[p[1]] = p[2]
+                    } else if (p.size == 3 && p[0] == "B") {
+                        addBlockedLoaded(p[1], p[2])
                     }
                 }
             } catch (_: Throwable) {
@@ -127,6 +132,87 @@ class UserDict(private val file: File) {
     @Synchronized
     fun wordCount(): Int = byKey.values.sumOf { it.size }
 
+    /** 是否有任何被用户手动删除（屏蔽）的候选；正常未屏蔽时热路径只做这一次判空。 */
+    @Synchronized
+    fun hasBlocked(): Boolean = blocked.isNotEmpty()
+
+    @Synchronized
+    fun isBlocked(word: String, key: String): Boolean = blocked[key]?.contains(word) == true
+
+    @Synchronized
+    fun addBlocked(word: String, key: String): Boolean {
+        if (word.isEmpty() || key.isEmpty() || key.length > 40 || word.length > 32) return false
+        val set = blocked.getOrPut(key) { LinkedHashSet() }
+        if (!set.add(word)) return false
+        trimBlockedLocked()
+        version++
+        scheduleSaveLocked()
+        return true
+    }
+
+    private fun addBlockedLoaded(word: String, key: String) {
+        if (word.isEmpty() || key.isEmpty() || key.length > 40 || word.length > 32) return
+        if (blockedCountLocked() >= MAX_BLOCKED) return
+        blocked.getOrPut(key) { LinkedHashSet() }.add(word)
+    }
+
+    private fun blockedCountLocked(): Int {
+        var n = 0
+        for (set in blocked.values) n += set.size
+        return n
+    }
+
+    /** 超过上限时删除最早加入的一条，保持文件与内存很小。 */
+    private fun trimBlockedLocked() {
+        while (blockedCountLocked() > MAX_BLOCKED) {
+            val it = blocked.entries.iterator()
+            var removed = false
+            while (it.hasNext()) {
+                val e = it.next()
+                val first = e.value.iterator()
+                if (first.hasNext()) {
+                    first.next()
+                    first.remove()
+                    removed = true
+                    if (e.value.isEmpty()) it.remove()
+                    break
+                }
+            }
+            if (!removed) break
+        }
+    }
+
+    @Synchronized
+    fun removeBlocked(word: String, key: String): Boolean {
+        val set = blocked[key] ?: return false
+        if (!set.remove(word)) return false
+        if (set.isEmpty()) blocked.remove(key)
+        version++
+        scheduleSaveLocked()
+        return true
+    }
+
+    @Synchronized
+    fun blockedCount(): Int = blockedCountLocked()
+
+    /** 全部被屏蔽候选（拼音 key → 词），按加入顺序排列，供设置页查看与恢复。 */
+    @Synchronized
+    fun snapshotBlocked(): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>(blockedCountLocked())
+        for ((key, set) in blocked) {
+            for (word in set) out.add(key to word)
+        }
+        return out
+    }
+
+    @Synchronized
+    fun clearBlocked() {
+        if (blocked.isEmpty()) return
+        blocked.clear()
+        version++
+        scheduleSaveLocked()
+    }
+
     @Synchronized
     fun preferredCount(): Int = preferredMap.size
 
@@ -183,9 +269,10 @@ class UserDict(private val file: File) {
 
     @Synchronized
     fun clearAll() {
-        if (byKey.isEmpty() && preferredMap.isEmpty()) return
+        if (byKey.isEmpty() && preferredMap.isEmpty() && blocked.isEmpty()) return
         byKey.clear()
         preferredMap.clear()
+        blocked.clear()
         version++
         scheduleSaveLocked()
     }
@@ -239,6 +326,11 @@ class UserDict(private val file: File) {
                 for ((r, wd) in preferredMap) {
                     w.write("P\t$r\t$wd\n")
                 }
+                for ((key, set) in blocked) {
+                    for (word in set) {
+                        w.write("B\t$word\t$key\n")
+                    }
+                }
             }
             if (!tmp.renameTo(file)) {
                 tmp.copyTo(file, overwrite = true)
@@ -250,5 +342,6 @@ class UserDict(private val file: File) {
 
     private companion object {
         const val SAVE_DEBOUNCE_MS = 160L
+        const val MAX_BLOCKED = 2000
     }
 }

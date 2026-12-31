@@ -9,8 +9,10 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.TextPaint
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
@@ -44,6 +46,14 @@ class CandidateStripView(
         fun onToggleMode()
         fun onHeart()
         fun onToggleExpand()
+        /** 触屏长按候选，或鼠标右键点击候选：请服务打开候选管理条。 */
+        fun onCandidateLongPress(indexInPage: Int) {}
+        fun onManagePin(indexInPage: Int) {}
+        fun onManageDelete(indexInPage: Int) {}
+        fun onManageCopy(indexInPage: Int) {}
+        fun onManageCancel() {}
+        /** 点击临时「下一词」联想条中的建议。 */
+        fun onPickNextWord(index: Int) {}
     }
 
     data class State(
@@ -60,7 +70,11 @@ class CandidateStripView(
         /** 预编辑胶囊内的光标位置（0..composing.length）；<0 表示默认末尾。 */
         val composingCursor: Int = -1,
         /** 当前页内焦点候选下标（↑/↓ 移动，空格上屏焦点候选）。 */
-        val focus: Int = 0
+        val focus: Int = 0,
+        /** >=0 时覆盖原候选区显示管理操作条（置顶/删除/复制/取消），不改变卡片宽高。 */
+        val manageIndex: Int = -1,
+        /** 完整上屏后临时显示的下一词续写建议（仅点击选中，不占用数字键/工具栏）。 */
+        val nextWords: List<String> = emptyList()
     )
 
     /** 卡片在视图内的位置（供服务计算扩展面板的锚点）。 */
@@ -182,6 +196,23 @@ class CandidateStripView(
         color = cIdleText
         textSize = sp(12.5f)
     }
+    private val manageBtnPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = cText
+        textSize = sp(12.5f)
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private val manageLabelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = cText
+        textSize = sp(13f)
+        typeface = Typeface.DEFAULT
+    }
+    private val nextLabelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = cNum
+        textSize = sp(12.5f)
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    private val manageLabels = arrayOf("置顶", "删除", "复制", "取消")
+    private val manageKinds = intArrayOf(K_MANAGE_PIN, K_MANAGE_DELETE, K_MANAGE_COPY, K_MANAGE_CANCEL)
 
     init {
         val dark = LiteTheme.isDark(context)
@@ -227,7 +258,11 @@ class CandidateStripView(
     private var cardRight = 0f
     private var cardBottom = 0f
 
-    private fun isActive(): Boolean = state.composing.isNotEmpty() || state.candidates.isNotEmpty()
+    private fun isActive(): Boolean =
+        state.composing.isNotEmpty() || state.candidates.isNotEmpty() || state.nextWords.isNotEmpty()
+
+    private fun isSuggestionMode(): Boolean =
+        state.composing.isEmpty() && state.candidates.isEmpty() && state.nextWords.isNotEmpty()
 
     /** 视图贴边还是保留 sideMargin：悬浮窗（可拖动 / 独立候选窗）贴边，软键盘顶部候选条两侧留白。 */
     private fun edgeToEdge(): Boolean = draggable || wrapCard
@@ -245,17 +280,19 @@ class CandidateStripView(
         if (newState == state) return
         val oldActive = isActive()
         val oldPreedit = usePreeditCapsule()
-        val newActive = newState.composing.isNotEmpty() || newState.candidates.isNotEmpty()
+        val oldSuggestion = isSuggestionMode()
+        val newActive = newState.composing.isNotEmpty() || newState.candidates.isNotEmpty() || newState.nextWords.isNotEmpty()
         val newPreedit = wrapCard && newState.showPreedit && newActive
         state = newState
+        val newSuggestion = isSuggestionMode()
         focusIndex = newState.focus
         preeditCursor = if (newState.composingCursor >= 0) {
             newState.composingCursor.coerceIn(0, newState.composing.length)
         } else {
             newState.composing.length
         }
-        // 只有活跃/非活跃切换或预编辑胶囊出现/消失才触发重新测量；候选文字变化只重绘
-        if (oldActive != newActive || oldPreedit != newPreedit) requestLayout()
+        // 只有活跃/非活跃切换、预编辑胶囊或下一词模式出现/消失才触发重新测量；文字变化只重绘
+        if (oldActive != newActive || oldPreedit != newPreedit || oldSuggestion != newSuggestion) requestLayout()
         invalidate()
     }
 
@@ -332,6 +369,7 @@ class CandidateStripView(
         numPaint.color = cNum
         hintPaint.color = cHint
         idleHintPaint.color = cIdleText
+        nextLabelPaint.color = cNum
         invalidate()
     }
 
@@ -394,6 +432,7 @@ class CandidateStripView(
             val w = min(maxWidth, lp + mw + dp(6f) + hw + dp(3f) + idleChevW + dp(2f))
             return Plan(false, w, idleH, 19f, emptyList(), "", mode, hint, mw, hw)
         }
+        if (isSuggestionMode()) return buildNextWordPlan(maxWidth, lp)
 
         val tb = toolbarTotalW()
         val n = state.candidates.size.coerceAtMost(PAGE_SIZE)
@@ -454,6 +493,48 @@ class CandidateStripView(
             x += colWidths[i] + gapUsed
         }
         return Plan(true, boxW, activeH, activeFontSp, slots, "", "", "", 0f, 0f)
+    }
+
+    /**
+     * 临时「下一词」联想条：前缀小标签 + 最多 6 个续写建议，沿用同一张 WinUI 卡片与 16sp 字号；
+     * 不显示数字编号和翻页/收藏/展开工具栏（避免误导为数字键选词），宽度按内容自适应。
+     */
+    private fun buildNextWordPlan(maxWidth: Float, lp: Float): Plan {
+        val label = "下一词"
+        nextLabelPaint.textSize = sp(12.5f)
+        val labelW = nextLabelPaint.measureText(label) + dp(8f)
+        val n = state.nextWords.size.coerceAtMost(NextWordPolicy.MAX_SUGGESTIONS)
+        candPaint.textSize = sp(activeFontSp)
+        val ws = FloatArray(n)
+        var naturalSum = 0f
+        for (i in 0 until n) {
+            val w = candPadStart + candPaint.measureText(state.nextWords[i]) + candPadEnd
+            ws[i] = w
+            naturalSum += w
+        }
+        val gapTotal = colGap * (n - 1)
+        val naturalContent = lp + labelW + naturalSum + gapTotal + dp(6f)
+        val boxW: Float
+        val gapUsed: Float
+        val colWidths: FloatArray
+        val naturalFits = naturalContent <= maxWidth + 0.5f
+        if (naturalFits) {
+            boxW = if (edgeToEdge()) naturalContent else maxWidth
+            gapUsed = colGap
+            colWidths = ws
+        } else {
+            boxW = maxWidth
+            gapUsed = 0f
+            val avail = max(1f, boxW - lp - labelW - dp(6f))
+            colWidths = allocateWidths(ws, avail, min(dp(28f), avail / n))
+        }
+        val slots = ArrayList<CandSlot>(n)
+        var x = lp + labelW
+        for (i in 0 until n) {
+            slots.add(CandSlot(x, colWidths[i], 0f, "", state.nextWords[i]))
+            x += colWidths[i] + gapUsed
+        }
+        return Plan(true, boxW, activeH, activeFontSp, slots, label, "", "", 0f, 0f)
     }
 
     /** 按自然宽度比例分配列宽，低于最小列宽的先固定，其余列再按比例分摊剩余宽度。 */
@@ -534,6 +615,17 @@ class CandidateStripView(
 
         if (draggable) drawHandle(canvas, left, cy)
 
+        if (isSuggestionMode()) {
+            drawNextWords(canvas, plan, left, top, bottom, cy)
+            return
+        }
+
+        val manageSlot = if (state.manageIndex in state.candidates.indices) state.manageIndex else -1
+        if (manageSlot >= 0) {
+            drawManage(canvas, left, top, right, bottom, cy, manageSlot)
+            return
+        }
+
         val candTop = top + dp(3f)
         val candBottom = bottom - dp(3f)
         val candCy = cy
@@ -570,6 +662,100 @@ class CandidateStripView(
         }
 
         drawToolbar(canvas, plan, left, top, bottom, cy)
+    }
+
+    /** 轻量下一词联想条绘制：左侧「下一词」标签 + 可点击的续写建议，无工具栏/数字键提示。 */
+    private fun drawNextWords(
+        canvas: Canvas,
+        plan: Plan,
+        left: Float,
+        top: Float,
+        bottom: Float,
+        cy: Float
+    ) {
+        nextLabelPaint.textSize = sp(12.5f)
+        canvas.drawText(plan.hint, left + leftPad(), baseline(nextLabelPaint, cy), nextLabelPaint)
+        val candTop = top + dp(3f)
+        val candBottom = bottom - dp(3f)
+        candPaint.textSize = sp(plan.fontSp)
+        for ((i, slot) in plan.slots.withIndex()) {
+            val sx = left + slot.x
+            val hd = hitDown
+            val pressed = hd?.kind == K_NEXTWORD && hd.index == i
+            if (pressed) {
+                canvas.drawRoundRect(
+                    RectF(sx + dp(1f), candTop + dp(1f), sx + slot.w - dp(1f), candBottom - dp(1f)),
+                    dp(6f), dp(6f), pressedPaint
+                )
+            }
+            val shown = fitText(candPaint, slot.text, max(1f, slot.w - candPadStart - candPadEnd))
+            canvas.drawText(shown, sx + candPadStart, baseline(candPaint, cy), candPaint)
+            hits.add(Hit(sx, top, sx + slot.w, bottom, K_NEXTWORD, i) { listener.onPickNextWord(i) })
+        }
+    }
+
+    /**
+     * 候选管理条：长按候选或鼠标右键后在原候选卡片内就地显示，不新建窗口、不改变卡片宽高，
+     * 因此不会带来窗口跳动或额外的无障碍/焦点问题。宽卡片左侧显示候选词，右侧是四个动作；
+     * 窄卡片只显示四个紧凑按钮，仍可完成全部操作。
+     */
+    private fun drawManage(
+        canvas: Canvas,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        cy: Float,
+        slot: Int
+    ) {
+        val innerL = left + leftPad()
+        val innerR = right - dp(6f)
+        val gap = dp(2f)
+        val btnW = min(dp(52f), max(dp(36f), (innerR - innerL - gap * 3f - dp(4f)) / 4f))
+        var cursor = innerR
+        manageBtnPaint.textSize = sp(12.5f)
+        for (i in manageLabels.indices.reversed()) {
+            val kind = manageKinds[i]
+            val l = cursor - btnW
+            val pressed = hitDown?.kind == kind && hitDown?.index == slot
+            val rr = RectF(l, top + dp(7f), cursor, bottom - dp(7f))
+            if (pressed) canvas.drawRoundRect(rr, dp(6f), dp(6f), pressedPaint)
+            manageBtnPaint.color = when (kind) {
+                K_MANAGE_CANCEL -> cNum
+                K_MANAGE_PIN -> cAccent
+                else -> cText
+            }
+            val label = manageLabels[i]
+            val tw = manageBtnPaint.measureText(label)
+            canvas.drawText(label, l + (btnW - tw) / 2f, baseline(manageBtnPaint, cy), manageBtnPaint)
+            hits.add(Hit(l, top + dp(4f), cursor, bottom - dp(4f), kind, slot) {
+                when (kind) {
+                    K_MANAGE_PIN -> listener.onManagePin(slot)
+                    K_MANAGE_DELETE -> listener.onManageDelete(slot)
+                    K_MANAGE_COPY -> listener.onManageCopy(slot)
+                    else -> listener.onManageCancel()
+                }
+            })
+            cursor = l - gap
+        }
+        val labelAvail = cursor - gap - innerL
+        if (labelAvail >= dp(44f)) {
+            manageLabelPaint.textSize = sp(13f)
+            manageLabelPaint.color = cText
+            val shown = fitText(manageLabelPaint, state.candidates[slot], labelAvail)
+            canvas.drawText(shown, innerL, baseline(manageLabelPaint, cy), manageLabelPaint)
+        }
+    }
+
+    private fun fitText(paint: TextPaint, text: String, maxW: Float): String {
+        if (maxW <= 0f) return ""
+        if (paint.measureText(text) <= maxW) return text
+        val ell = "…"
+        val avail = maxW - paint.measureText(ell)
+        if (avail <= 0f) return ell
+        var end = text.length
+        while (end > 0 && paint.measureText(text, 0, end) > avail) end--
+        return if (end <= 0) ell else text.substring(0, end) + ell
     }
 
     /**
@@ -752,6 +938,50 @@ class CandidateStripView(
     private var draggingWindow = false
     private var lastRawX = 0f
     private var lastRawY = 0f
+    private var longPressFired = false
+    private var longPressSlot = -1
+    private val longPressRunnable = Runnable {
+        val slot = longPressSlot
+        longPressSlot = -1
+        if (slot < 0 || state.manageIndex >= 0) return@Runnable
+        val hd = hitDown
+        if (hd == null || hd.kind != K_CAND || hd.index != slot) return@Runnable
+        longPressFired = true
+        hitDown = null
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        listener.onCandidateLongPress(slot)
+        invalidate()
+    }
+
+    private fun cancelLongPressPending() {
+        if (longPressSlot >= 0) {
+            removeCallbacks(longPressRunnable)
+            longPressSlot = -1
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelLongPressPending()
+        hitDown = null
+        longPressFired = false
+        super.onDetachedFromWindow()
+    }
+
+    /** 鼠标右键（次级按键）在候选上按下时直接打开候选管理条。 */
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS &&
+            (event.buttonState and MotionEvent.BUTTON_SECONDARY) != 0
+        ) {
+            val h = findHit(event.x, event.y)
+            if (h != null && h.kind == K_CAND && state.manageIndex < 0) {
+                cancelLongPressPending()
+                hitDown = null
+                listener.onCandidateLongPress(h.index)
+                return true
+            }
+        }
+        return super.onGenericMotionEvent(event)
+    }
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -765,7 +995,22 @@ class CandidateStripView(
                     lastRawY = event.rawY
                     return true
                 }
+                // 少数鼠标/触控板把右键直接作为带 BUTTON_SECONDARY 的 ACTION_DOWN 送入
+                if ((event.buttonState and MotionEvent.BUTTON_SECONDARY) != 0) {
+                    val rh = findHit(event.x, event.y)
+                    if (rh != null && rh.kind == K_CAND && state.manageIndex < 0) {
+                        listener.onCandidateLongPress(rh.index)
+                        return true
+                    }
+                }
+                longPressFired = false
+                cancelLongPressPending()
                 hitDown = findHit(event.x, event.y)
+                val hd = hitDown
+                if (hd != null && hd.kind == K_CAND && state.manageIndex < 0) {
+                    longPressSlot = hd.index
+                    postDelayed(longPressRunnable, ViewConfiguration.getLongPressTimeout().toLong())
+                }
                 invalidate()
                 return hitDown != null
             }
@@ -778,8 +1023,10 @@ class CandidateStripView(
                     if (dx != 0 || dy != 0) dragCallback?.invoke(dx, dy)
                     return true
                 }
+                if (longPressFired) return true
                 val hd = hitDown
                 if (hd != null && hypot((event.x - downX).toDouble(), (event.y - downY).toDouble()) > dp(12f).toDouble()) {
+                    cancelLongPressPending()
                     hitDown = null
                     invalidate()
                 }
@@ -789,6 +1036,13 @@ class CandidateStripView(
                 if (draggingWindow) {
                     draggingWindow = false
                     dragEndCallback?.invoke()
+                    return true
+                }
+                cancelLongPressPending()
+                if (longPressFired) {
+                    longPressFired = false
+                    hitDown = null
+                    invalidate()
                     return true
                 }
                 val h = hitDown
@@ -803,6 +1057,8 @@ class CandidateStripView(
                 return false
             }
             MotionEvent.ACTION_CANCEL -> {
+                cancelLongPressPending()
+                longPressFired = false
                 if (draggingWindow) {
                     draggingWindow = false
                     dragEndCallback?.invoke()
@@ -831,5 +1087,10 @@ class CandidateStripView(
         private const val K_NEXT = 5
         private const val K_HEART = 7
         private const val K_EXPAND = 8
+        private const val K_MANAGE_PIN = 10
+        private const val K_MANAGE_DELETE = 11
+        private const val K_MANAGE_COPY = 12
+        private const val K_MANAGE_CANCEL = 13
+        private const val K_NEXTWORD = 14
     }
 }

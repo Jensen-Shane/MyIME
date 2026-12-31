@@ -36,7 +36,8 @@ class ExpandedPanelView(
         PHRASE("常用语"),
         CLIP("剪贴板"),
         SYMBOL("符号"),
-        EMOJI("表情")
+        EMOJI("表情"),
+        CANDIDATE("候选")
     }
 
     interface Listener {
@@ -49,6 +50,10 @@ class ExpandedPanelView(
         fun onPickClipboard(index: Int)
         fun onClearClipboard()
         fun onInsertText(text: String)
+        /** 点击候选网格中的第 index 个候选（整条候选池下标）。 */
+        fun onPickCandidate(index: Int)
+        /** 候选网格上一页（delta=-1）/ 下一页（delta=1）。 */
+        fun onCandidatePage(delta: Int)
     }
 
     data class State(
@@ -59,6 +64,9 @@ class ExpandedPanelView(
         val phrases: List<String> = emptyList(),
         val clipboard: List<String> = emptyList(),
         val clipboardEnabled: Boolean = true,
+        /** 候选池文字（仅「候选」分页传入，其他分页为空，不增加常驻数据）。 */
+        val candidates: List<String> = emptyList(),
+        val candidatePage: Int = 0,
         val accent: Int = LiteTheme.byId("blue").primary,
         val dark: Boolean = false
     )
@@ -88,6 +96,7 @@ class ExpandedPanelView(
         private const val GRID_COLS = 8
         private const val GRID_CELL_H_DP = 40f
         private const val GRID_GAP_DP = 6f
+        private const val CANDIDATE_CELL_H_DP = 38f
         private const val RADIUS_DP = 8f
         private const val MAX_CLIP_VISIBLE = 6
 
@@ -112,6 +121,8 @@ class ExpandedPanelView(
             Page.CLIP -> CLIP_ROW_H_DP * CLIP_ROWS + CLIP_ROW_GAP_DP * (CLIP_ROWS - 1)
             Page.SYMBOL -> GRID_CELL_H_DP * 5 + GRID_GAP_DP * 4
             Page.EMOJI -> GRID_CELL_H_DP * 4 + GRID_GAP_DP * 3
+            Page.CANDIDATE -> CANDIDATE_CELL_H_DP * CandidateGridPolicy.ROWS +
+                GRID_GAP_DP * (CandidateGridPolicy.ROWS - 1)
         }
 
         private fun viewHeightDp(page: Page): Float =
@@ -189,6 +200,16 @@ class ExpandedPanelView(
     private val emojiTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = cText
         textSize = sp(22f)
+        textAlign = Paint.Align.CENTER
+    }
+    private val candidateTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = cText
+        textSize = sp(13f)
+        textAlign = Paint.Align.CENTER
+    }
+    private val navPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = cSub
+        textSize = sp(16f)
         textAlign = Paint.Align.CENTER
     }
     private val hintPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -273,6 +294,8 @@ class ExpandedPanelView(
         clipTextPaint.color = cText
         symTextPaint.color = cText
         emojiTextPaint.color = cText
+        candidateTextPaint.color = cText
+        navPaint.color = cSub
         hintPaint.color = cSub
     }
 
@@ -333,6 +356,8 @@ class ExpandedPanelView(
             if (hasPhrases) {
                 hits.add(Hit(x1 - dp(110f), y, x1, y + dp(HEADER_H_DP)) { listener.onOpenSettings() })
             }
+        } else if (state.page == Page.CANDIDATE) {
+            drawCandidateHeader(canvas, x1, y, headerCy)
         } else {
             statusPaint.color = cSub
             val status = buildString {
@@ -377,6 +402,114 @@ class ExpandedPanelView(
             Page.CLIP -> drawClipPage(canvas, x0, x1, y, accent)
             Page.SYMBOL -> drawGridPage(canvas, x0, x1, y, SYMBOLS, 5, symTextPaint, accent)
             Page.EMOJI -> drawGridPage(canvas, x0, x1, y, EMOJIS, 4, emojiTextPaint, accent)
+            Page.CANDIDATE -> drawCandidatePage(canvas, x0, x1, y, accent)
+        }
+    }
+
+    /** 「候选」分页标题行：总数、当前页/总页数，以及可点击的上一页/下一页按钮（无翻页时只显示空提示）。 */
+    private fun drawCandidateHeader(canvas: Canvas, x1: Float, y: Float, headerCy: Float) {
+        val total = state.candidates.size
+        val pages = CandidateGridPolicy.pageCount(total)
+        val cur = CandidateGridPolicy.clampPage(state.candidatePage, total)
+        val headerH = dp(HEADER_H_DP)
+        val navW = dp(28f)
+        val navGap = dp(2f)
+        val nextL = x1 - navW
+        val prevL = nextL - navW - navGap
+        val infoRight = if (pages > 1) prevL - dp(4f) else x1
+        statusPaint.color = cSub
+        val info = if (total == 0) "暂无候选" else "共 $total 个 · 第 ${cur + 1}/$pages 页"
+        canvas.drawText(info, infoRight, baseline(statusPaint, headerCy), statusPaint)
+        if (pages <= 1) return
+        val canPrev = cur > 0
+        val canNext = cur < pages - 1
+        drawCandidateNavButton(canvas, prevL, y, nextL - navGap, y + headerH, "‹", canPrev) {
+            listener.onCandidatePage(-1)
+        }
+        drawCandidateNavButton(canvas, nextL, y, x1, y + headerH, "›", canNext) {
+            listener.onCandidatePage(1)
+        }
+    }
+
+    private fun drawCandidateNavButton(
+        canvas: Canvas,
+        l: Float, t: Float, r: Float, b: Float,
+        label: String,
+        enabled: Boolean,
+        action: () -> Unit
+    ) {
+        val cx = (l + r) / 2f
+        val cy = (t + b) / 2f
+        if (!enabled) {
+            navPaint.color = LiteTheme.withAlpha(cSub, 80)
+            canvas.drawText(label, cx, baseline(navPaint, cy), navPaint)
+            return
+        }
+        val myIdx = hits.size
+        if (pressedIdx == myIdx) {
+            accentFillPaint.color = LiteTheme.withAlpha(state.accent, 28)
+            canvas.drawRoundRect(RectF(l, t, r, b), dp(5f), dp(5f), accentFillPaint)
+        }
+        navPaint.color = state.accent
+        canvas.drawText(label, cx, baseline(navPaint, cy), navPaint)
+        hits.add(Hit(l, t, r, b, action))
+    }
+
+    /**
+     * 「候选」分页网格：4 列 × 5 行 = 20 个/页，候选文字超长时省略显示，点击提交整条候选池下标。
+     * 只绘制当前页，210 条候选时临时绘制开销也固定为一页 20 个格子。
+     */
+    private fun drawCandidatePage(canvas: Canvas, x0: Float, x1: Float, yStart: Float, accent: Int) {
+        val total = state.candidates.size
+        if (total == 0) {
+            val contentH = contentHeightDp(Page.CANDIDATE)
+            canvas.drawText(
+                "当前没有候选",
+                (x0 + x1) / 2f,
+                baseline(hintPaint, yStart + dp(contentH) / 2f),
+                hintPaint
+            )
+            return
+        }
+        val cols = CandidateGridPolicy.COLS
+        val rows = CandidateGridPolicy.ROWS
+        val gap = dp(GRID_GAP_DP)
+        val cellW = (x1 - x0 - gap * (cols - 1)) / cols
+        val cellH = dp(CANDIDATE_CELL_H_DP)
+        val page = CandidateGridPolicy.clampPage(state.candidatePage, total)
+        val start = CandidateGridPolicy.pageStart(page, total)
+        val end = CandidateGridPolicy.pageEnd(page, total)
+        val count = end - start
+        for (r in 0 until rows) {
+            val y = yStart + r * (cellH + gap)
+            for (c in 0 until cols) {
+                val local = r * cols + c
+                if (local >= count) break
+                val idx = start + local
+                val cx0 = x0 + c * (cellW + gap)
+                val rect = RectF(cx0, y, cx0 + cellW, y + cellH)
+                val myIdx = hits.size
+                if (pressedIdx == myIdx) {
+                    accentFillPaint.color = LiteTheme.blend(cBtn, accent, if (state.dark) 0.28f else 0.22f)
+                    canvas.drawRoundRect(rect, dp(6f), dp(6f), accentFillPaint)
+                    accentStrokePaint.color = LiteTheme.withAlpha(accent, 150)
+                    canvas.drawRoundRect(rect, dp(6f), dp(6f), accentStrokePaint)
+                } else {
+                    btnPaint.color = cBtn
+                    canvas.drawRoundRect(rect, dp(6f), dp(6f), btnPaint)
+                }
+                val raw = state.candidates[idx].replace('\n', ' ').replace('\t', ' ')
+                val text = TextUtils.ellipsize(
+                    raw, candidateTextPaint, cellW - dp(8f), TextUtils.TruncateAt.END
+                ).toString()
+                canvas.drawText(
+                    text,
+                    (rect.left + rect.right) / 2f,
+                    baseline(candidateTextPaint, (rect.top + rect.bottom) / 2f),
+                    candidateTextPaint
+                )
+                hits.add(Hit(rect.left, rect.top, rect.right, rect.bottom) { listener.onPickCandidate(idx) })
+            }
         }
     }
 

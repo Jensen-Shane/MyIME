@@ -200,6 +200,34 @@ class PinyinEngineTest {
     }
 
     @Test
+    fun blockedCandidateIsFilteredAndCanBeRestored() {
+        val (e, user) = engineWithUser()
+        val raw = "nihao"
+        val before = e.candidates(raw, PinyinEngine.CANDIDATE_LIMIT, null)
+        val first = before.first()
+        assertTrue("before=${before.take(3)}", before.size > 3)
+        user.addBlocked(first.text, first.key)
+        val after = e.candidates(raw, PinyinEngine.CANDIDATE_LIMIT, null)
+        println("blocked '${first.text}' key='${first.key}' -> after top=${after.take(3).map { it.text }}")
+        assertTrue("blocked word must disappear", after.none { it.text == first.text })
+        assertEquals("next candidate should move up", before[1].text, after.first().text)
+        assertTrue("list should still be rich", after.size >= 140)
+        assertTrue("no duplicates after filtering", after.size == after.map { it.text }.toSet().size)
+
+        // 同一词只在被屏蔽的 key 下消失，不误伤其他 key 下的候选
+        val other = before[1]
+        val wrongKey = if (other.key == "not-the-key") "other-key" else "not-the-key"
+        user.addBlocked(other.text, wrongKey)
+        val notHurt = e.candidates(raw, PinyinEngine.CANDIDATE_LIMIT, null)
+        assertTrue("blocking under another key must not hide candidate", notHurt.any { it.text == other.text })
+
+        user.removeBlocked(first.text, first.key)
+        val restored = e.candidates(raw, PinyinEngine.CANDIDATE_LIMIT, null)
+        assertEquals("restore should bring preferred top back", first.text, restored.first().text)
+        assertEquals(before.map { it.text }, restored.map { it.text })
+    }
+
+    @Test
     fun shortAndMediumInputsAreRich() {
         val e = engine()
         for (raw in listOf("w", "ni", "shi", "nihao", "nihaozhelis", "nihaozhe")) {

@@ -1,7 +1,7 @@
 package com.liteime.input
 
-import android.util.Base64
 import java.io.File
+import java.util.Base64
 
 /**
  * 常用语本地存储（Phase 4）。
@@ -24,7 +24,7 @@ class PhraseStore(private val file: File) {
                     val line = raw.trim()
                     if (line.isNotEmpty() && items.size < MAX_PHRASES) {
                         try {
-                            val text = String(Base64.decode(line, Base64.NO_WRAP), Charsets.UTF_8)
+                            val text = String(Base64.getDecoder().decode(line), Charsets.UTF_8)
                             if (text.isNotBlank() && !items.contains(text)) items.add(text)
                         } catch (_: Throwable) {
                         }
@@ -80,9 +80,15 @@ class PhraseStore(private val file: File) {
             file.parentFile?.mkdirs()
             val sb = StringBuilder()
             for (t in items) {
-                sb.append(Base64.encodeToString(t.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)).append('\n')
+                sb.append(Base64.getEncoder().encodeToString(t.toByteArray(Charsets.UTF_8))).append('\n')
             }
-            file.writeText(sb.toString(), Charsets.UTF_8)
+            // 先写临时文件再改名，避免输入法进程在写盘瞬间被杀导致常用语文件半截损坏
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(sb.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
         } catch (_: Throwable) {
         }
     }

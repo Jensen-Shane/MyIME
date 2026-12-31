@@ -60,6 +60,23 @@ class ContextModel(private val file: File) {
         return if (m.isEmpty()) emptyMap() else HashMap(m)
     }
 
+    /**
+     * 下一词联想：直接扫描当前前词的小表并交给纯逻辑策略排序，不复制整个上下文模型。
+     * 数据来源与候选排序共用同一份 bigram 数据，不新增文件或格式。
+     */
+    @Synchronized
+    fun nextSuggestions(
+        prev: String,
+        currentWord: String? = null,
+        limit: Int = NextWordPolicy.MAX_SUGGESTIONS
+    ): List<NextWordPolicy.Suggestion> {
+        val m = map[prev] ?: return emptyList()
+        if (m.isEmpty()) return emptyList()
+        val pairs = ArrayList<Pair<String, Int>>(m.size)
+        for ((next, count) in m) pairs.add(next to count)
+        return NextWordPolicy.select(prev, currentWord, pairs, limit)
+    }
+
     @Synchronized
     fun addPair(prev: String, next: String, delta: Int = 1) {
         if (!validPrev(prev) || !validNext(next)) return

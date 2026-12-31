@@ -63,6 +63,8 @@ class LiteImeService : InputMethodService() {
         private const val ANCHOR_WAIT_TIMEOUT_MS = 90L
         private const val ANCHOR_RETRY_MS = 24L
         private const val ANCHOR_POLL_MS = 120L
+        /** 下一词建议自动收起时间：约 6 秒无操作即消失，不常驻。 */
+        private const val NEXT_WORD_HIDE_MS = 6000L
 
         private val MODIFIER_KEYCODES = setOf(
             KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT,
@@ -111,6 +113,8 @@ class LiteImeService : InputMethodService() {
     /** candidates 对应的输入串，用于判断结果是否落后于当前 raw（防止快打时误上屏旧候选）。 */
     private var candidatesRaw = ""
     private var page = 0
+    /** >=0 时当前页内该下标候选处于管理态（长按/右键打开：置顶/删除/复制/取消）。 */
+    private var manageCandidate = -1
     /** 当前页内焦点候选下标（0..PAGE_SIZE-1），空格/回车等上屏焦点候选；↑/↓ 只改它并重绘。 */
     private var focusIndex = 0
     /** 组字拼音内的光标位置（0..raw.length），仅编辑时用；纯 ←/→ 移动不重算候选。 */
@@ -128,6 +132,7 @@ class LiteImeService : InputMethodService() {
     private var hostCompat: HostCompat? = null
     private var hostKey: String = "unknown|0"
     private var hostInputType = 0
+    private var hostImeOptions = 0
     private var hostProfile = HostCompat.Profile()
     // ---- 0.9.14：应用输入法白名单（只在宿主切换 / 设置变化时更新，按键与候选路径只读布尔） ----
     private var whitelistSnapshot = WhitelistSnapshot()
@@ -190,6 +195,8 @@ class LiteImeService : InputMethodService() {
     private var panelWindow: FloatingPanelWindow? = null
     private var panelExpanded = false
     private var panelPage = ExpandedPanelView.Page.MAIN
+    /** 「候选」分页当前页码（0 起；随候选变化夹紧，新组字/收起时归零）。 */
+    private var panelCandPage = 0
     private var panelClipItems: List<String> = emptyList()
     private var phraseStore: PhraseStore? = null
     private var panelPhrases: List<String> = emptyList()
@@ -198,6 +205,12 @@ class LiteImeService : InputMethodService() {
     /** 上一次渲染时是否有组字/候选：用于在组字结束（上屏/取消）瞬间自动收起面板，
      *  同时允许空闲状态（小标签）也能手动展开面板。 */
     private var panelHadContent = false
+    // ---- 0.9.17 轻量下一词联想（复用上下文搭配 bigram，不新增模型/文件/窗口/线程） ----
+    private var nextSuggestions: List<NextWordPolicy.Suggestion> = emptyList()
+    /** 生成当前下一词建议时使用的前词 key；点击后据此强化原始 bigram。 */
+    private var nextWordPrev: String? = null
+    /** 刚上屏后宿主可能异步回调选区变化，这个短暂窗口内不撤销刚算出的下一词。 */
+    private var nextWordSelectionGuardUntil = 0L
     private val inst: Int get() = System.identityHashCode(this)
 
     // ---- 光标锚点与候选窗位置（屏幕坐标） ----
@@ -230,7 +243,7 @@ class LiteImeService : InputMethodService() {
     private var receivedAnchorThisInput = false
     private val anchorRetryRunnable = Runnable {
         val cw = caretWindow ?: return@Runnable
-        if (raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown) {
+        if (hasCaretContent() && usingOverlay && !softShown && !isInputViewShown) {
             layoutCaretWindow(cw, force = true)
         }
     }
@@ -240,7 +253,7 @@ class LiteImeService : InputMethodService() {
         val forceNow = caretLayoutForce
         caretLayoutForce = false
         val cw = caretWindow ?: return@Runnable
-        if (raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown && inputActive) {
+        if (hasCaretContent() && usingOverlay && !softShown && !isInputViewShown && inputActive) {
             layoutCaretWindow(cw, force = forceNow)
         }
     }
@@ -250,7 +263,7 @@ class LiteImeService : InputMethodService() {
      */
     private val anchorPollRunnable = object : Runnable {
         override fun run() {
-            if (!inputActive || raw.isEmpty() || !usingOverlay || softShown || isInputViewShown) return
+            if (!inputActive || !hasCaretContent() || !usingOverlay || softShown || isInputViewShown) return
             if (!hostProfile.cursorAnchor || hostAnchorAbsentThisInput) return
             val cw = caretWindow
             if (cw == null || !cw.isShown()) return
@@ -264,6 +277,11 @@ class LiteImeService : InputMethodService() {
         }
     }
 
+    private val nextWordHideRunnable = Runnable {
+        if (nextSuggestions.isEmpty()) return@Runnable
+        clearNextWords()
+        if (!whitelistHost) renderBar()
+    }
     private val candidateTask = Runnable {
         val r = pendingRaw
         val gen = pendingGen
@@ -281,6 +299,7 @@ class LiteImeService : InputMethodService() {
         uiHandler.post {
             if (gen != candidateGen) return@post
             if (r != raw.toString()) return@post
+            manageCandidate = -1
             candidates = list
             candidatesRaw = r
             val maxPage = if (list.isEmpty()) 0 else (list.size - 1) / PAGE_SIZE
@@ -316,7 +335,33 @@ class LiteImeService : InputMethodService() {
         }
 
         override fun onToggleExpand() {
+            if (manageCandidate >= 0) manageCandidate = -1
+            dismissNextWords()
             setPanelExpanded(!panelExpanded)
+        }
+
+        override fun onCandidateLongPress(indexInPage: Int) {
+            openCandidateManage(indexInPage)
+        }
+
+        override fun onManagePin(indexInPage: Int) {
+            pinCandidateAt(indexInPage)
+        }
+
+        override fun onManageDelete(indexInPage: Int) {
+            deleteCandidateAt(indexInPage)
+        }
+
+        override fun onManageCopy(indexInPage: Int) {
+            copyCandidateAt(indexInPage)
+        }
+
+        override fun onManageCancel() {
+            cancelCandidateManage()
+        }
+
+        override fun onPickNextWord(index: Int) {
+            pickNextWord(index)
         }
     }
 
@@ -357,6 +402,9 @@ class LiteImeService : InputMethodService() {
             if (page == ExpandedPanelView.Page.PHRASE) {
                 panelPhrases = phraseStore?.load() ?: emptyList()
             }
+            if (page == ExpandedPanelView.Page.CANDIDATE) {
+                panelCandPage = CandidateGridPolicy.clampPage(panelCandPage, candidates.size)
+            }
             if (panelExpanded) {
                 updatePanelState()
                 repositionPanel()
@@ -384,6 +432,24 @@ class LiteImeService : InputMethodService() {
 
         override fun onInsertText(text: String) {
             insertPanelText(text, collapseAfter = false)
+        }
+
+        override fun onPickCandidate(index: Int) {
+            ensureFreshSync()
+            if (index !in candidates.indices) {
+                updatePanelState()
+                return
+            }
+            selectCandidate(index)
+        }
+
+        override fun onCandidatePage(delta: Int) {
+            val total = candidates.size
+            if (CandidateGridPolicy.pageCount(total) <= 1) return
+            val next = CandidateGridPolicy.clampPage(panelCandPage + delta, total)
+            if (next == panelCandPage) return
+            panelCandPage = next
+            if (panelExpanded) updatePanelState()
         }
     }
 
@@ -440,6 +506,7 @@ class LiteImeService : InputMethodService() {
         override fun onOpenSymbols() {
             if (rawKeyboardActive()) return
             collapsePanel()
+            dismissNextWords()
             keyboardLayer = LAYER_SYMBOLS
             shiftOn = false
             refreshSoftKeyboard()
@@ -447,6 +514,7 @@ class LiteImeService : InputMethodService() {
         override fun onBackToLetters() {
             if (rawKeyboardActive()) return
             collapsePanel()
+            dismissNextWords()
             keyboardLayer = LAYER_LETTERS
             refreshSoftKeyboard()
         }
@@ -632,11 +700,101 @@ class LiteImeService : InputMethodService() {
     private fun isSmartContextEnabled(): Boolean =
         prefs?.getBoolean(ContextModel.KEY_SMART_CONTEXT, true) ?: true
 
+    private fun hasCaretContent(): Boolean = raw.isNotEmpty() || nextSuggestions.isNotEmpty()
+
+    /** 清空临时下一词联想（不主动渲染）；返回清空前是否持有可见/待用状态。 */
+    private fun clearNextWords(): Boolean {
+        val had = nextSuggestions.isNotEmpty() || nextWordPrev != null
+        uiHandler.removeCallbacks(nextWordHideRunnable)
+        nextSuggestions = emptyList()
+        nextWordPrev = null
+        nextWordSelectionGuardUntil = 0L
+        return had
+    }
+
+    /** 用户开始新的输入动作时收起下一词条；仅当确实有下一词显示时才重绘。 */
+    private fun dismissNextWords() {
+        if (!clearNextWords()) return
+        renderBar()
+    }
+
+    /** 计算下一轮下一词建议；只有完整上屏后空闲、开启开关、非密码/无痕时才会返回非空。 */
+    private fun computeNextSuggestions(currentWord: String?): List<NextWordPolicy.Suggestion> {
+        nextWordPrev = null
+        if (whitelistHost || !inputActive || composing || raw.isNotEmpty() ||
+            !isSmartContextEnabled() || learningSuspended()
+        ) {
+            return emptyList()
+        }
+        val prev = lastContextKey ?: return emptyList()
+        val list = contextModel?.nextSuggestions(prev, currentWord, NextWordPolicy.MAX_SUGGESTIONS) ?: emptyList()
+        if (list.isNotEmpty()) nextWordPrev = prev
+        return list
+    }
+
+    /** 完整选词/点击下一词上屏后统一走这里：更新建议列表、定时自动收起并刷新对应宿主条。 */
+    private fun showNextWordsAfterCommit(currentWord: String?) {
+        uiHandler.removeCallbacks(nextWordHideRunnable)
+        val list = computeNextSuggestions(currentWord)
+        nextSuggestions = list
+        if (list.isNotEmpty()) {
+            uiHandler.postDelayed(nextWordHideRunnable, NEXT_WORD_HIDE_MS)
+            nextWordSelectionGuardUntil = SystemClock.uptimeMillis() + 260L
+            if (usingOverlay && !softShown && !isInputViewShown) {
+                // 连续点选下一词时旧窗口先收起，等新光标锚点到达再按新建议宽度显示，避免旧卡片闪现/被裁切。
+                stopAnchorPoll()
+                caretWindow?.hide()
+                caretHasPos = false
+                caretUsedAnchor = false
+                caretAnchor = null
+                caretAboveLocked = null
+                // 光标已移到新上屏词之后：标脏并请求新锚点，下一词条等新锚点到达再定位，不闪到旧位置。
+                invalidateAnchor(true)
+            }
+        } else {
+            nextWordSelectionGuardUntil = 0L
+        }
+        renderBar()
+    }
+
+    /** 点击/鼠标点选下一词建议：提交建议词、只强化原始 bigram，不写 user_dict，再尝试续接下一轮。 */
+    private fun pickNextWord(index: Int) {
+        if (whitelistHost || !inputActive || composing || raw.isNotEmpty()) return
+        val s = nextSuggestions.getOrNull(index) ?: return
+        val prev = nextWordPrev
+        uiHandler.removeCallbacks(nextWordHideRunnable)
+        commitTextToHost(s.display)
+        if (isSmartContextEnabled() && !learningSuspended() && !prev.isNullOrEmpty()) {
+            contextModel?.addPair(prev, s.learnedNext)
+            lastContextKey = ContextModel.tailKey(s.display)
+        } else {
+            lastContextKey = null
+        }
+        Log.i(TAG, "next word pick prev=$prev learned=${s.learnedNext} shown=${s.display}")
+        nextSuggestions = emptyList()
+        nextWordPrev = null
+        showNextWordsAfterCommit(s.display)
+    }
+
+    /** 当前输入框是否要求暂停学习（密码/无痕/IME_FLAG_NO_PERSONALIZED_LEARNING）。 */
+    private fun learningSuspended(): Boolean =
+        LearningPolicy.suspendsLearning(hostInputType, hostImeOptions)
+
+    private fun showLearningPausedToast() {
+        try {
+            Toast.makeText(this, "当前为密码/无痕输入，已暂停学习", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+        }
+    }
+
     /** 设置页切换模糊音 / 上下文联想开关后调用：立刻生效并重算当前组字。 */
     fun onInputOptionsChanged() {
         val cfg = loadFuzzyConfig()
         engine?.setFuzzy(cfg)
-        if (!isSmartContextEnabled()) lastContextKey = null
+        if (!isSmartContextEnabled()) {
+            lastContextKey = null
+            clearNextWords()
+        }
         Log.i(TAG, "input options -> fuzzy=${cfg.signature} smartCtx=${isSmartContextEnabled()}")
         if (raw.isNotEmpty()) recompute(resetPage = true) else renderBar()
     }
@@ -648,6 +806,7 @@ class LiteImeService : InputMethodService() {
     /** 清掉可能残留的组字/候选/悬浮窗，白名单应用内不显示轻输入的任何输入界面。 */
     private fun releaseWhitelistState() {
         collapsePanel()
+        clearNextWords()
         if (raw.isNotEmpty() || candidates.isNotEmpty() || composing) clearState()
         hideAllOverlays()
         usingOverlay = false
@@ -748,6 +907,8 @@ class LiteImeService : InputMethodService() {
     fun onUserDictChanged() {
         userDict?.load()
         contextModel?.load()
+        lastContextKey = null
+        clearNextWords()
         if (raw.isNotEmpty()) recompute(resetPage = true) else renderBar()
     }
 
@@ -762,6 +923,7 @@ class LiteImeService : InputMethodService() {
         userDict?.load()
         contextModel?.load()
         lastContextKey = null
+        clearNextWords()
         refreshSoftKeyboard()
         applyAppearance()
         floatingBar?.applyOverlaySettings()
@@ -784,6 +946,7 @@ class LiteImeService : InputMethodService() {
                 ed.load(entries)
                 Log.i(TAG, "ext packs reloaded: entries=${entries.size} keys=${ed.keyCount()} ver=${ed.version}")
                 uiHandler.post {
+                    clearNextWords()
                     if (raw.isNotEmpty()) recompute(resetPage = true) else renderBar()
                     if (panelExpanded) {
                         updatePanelState()
@@ -926,6 +1089,7 @@ class LiteImeService : InputMethodService() {
         if (!inputActive) return
         suppressPanelAutoCollapse = true
         try {
+            clearNextWords()
             commitFocusedAndFlush()
             commitTextToHost(text)
             lastContextKey = null
@@ -1019,6 +1183,7 @@ class LiteImeService : InputMethodService() {
     private fun hideAllOverlays() {
         hidingOverlays = true
         try {
+            clearNextWords()
             uiHandler.removeCallbacks(caretLayoutRunnable)
             caretLayoutScheduled = false
             caretLayoutForce = false
@@ -1129,6 +1294,12 @@ class LiteImeService : InputMethodService() {
             if (from >= to) emptyList() else candidates.subList(from, to).map { it.text }
         }
         val pageCount = if (candidates.isEmpty()) 1 else (candidates.size + PAGE_SIZE - 1) / PAGE_SIZE
+        val manage = if (manageCandidate in slice.indices) manageCandidate else -1
+        val nextWords = if (raw.isEmpty() && candidates.isEmpty() && nextSuggestions.isNotEmpty()) {
+            nextSuggestions.map { it.display }
+        } else {
+            emptyList()
+        }
         return CandidateStripView.State(
             chineseMode = chineseMode,
             composing = raw.toString(),
@@ -1140,7 +1311,9 @@ class LiteImeService : InputMethodService() {
             capsLock = capsLock,
             showPreedit = !hostProfile.preeditInHost && !(softShown || isInputViewShown),
             composingCursor = rawCursor,
-            focus = focusIndex.coerceIn(0, PAGE_SIZE - 1)
+            focus = focusIndex.coerceIn(0, PAGE_SIZE - 1),
+            manageIndex = manage,
+            nextWords = nextWords
         )
     }
 
@@ -1162,7 +1335,7 @@ class LiteImeService : InputMethodService() {
         // 避免每键出现「旧宽度/旧候选 → 新宽度/新候选」两阶段变化和窗口闪烁。
         // 只有 raw 为空（取消/上屏/清空）才允许立即进入空闲态。
         if (r.isNotEmpty() && candidatesRaw != r) return
-        val activeNow = r.isNotEmpty() || candidates.isNotEmpty()
+        val activeNow = r.isNotEmpty() || candidates.isNotEmpty() || nextSuggestions.isNotEmpty()
         val wasActive = panelHadContent
         // 组字结束后（上屏 / 取消 / 清空）自动收起扩展面板；空闲时手动展开的面板保持打开
         if (panelExpanded && panelHadContent && !activeNow && !suppressPanelAutoCollapse) collapsePanel()
@@ -1283,9 +1456,16 @@ class LiteImeService : InputMethodService() {
             return
         }
         if (!changed) return
+        // 刚上屏后宿主可能异步补发一次选区回调：短暂窗口内不撤销刚算出的下一词。
+        if (nextSuggestions.isNotEmpty() && SystemClock.uptimeMillis() < nextWordSelectionGuardUntil) {
+            Log.d(TAG, "selection changed after commit -> keep next words")
+            return
+        }
         // 空闲态移动光标 / 切换输入框：旧上下文搭配不再可信
         lastContextKey = null
+        val hadNext = clearNextWords()
         invalidateAnchor(true)
+        if (hadNext) renderBar()
         Log.d(TAG, "selection changed -> anchor refresh sel=$newSelStart..$newSelEnd cmp=$candidatesStart..$candidatesEnd raw=${raw.length}")
     }
 
@@ -1310,7 +1490,7 @@ class LiteImeService : InputMethodService() {
         }
         cancelAnchorWait()
         if (hostMutationDepth > 0) return
-        if (usingOverlay && !softShown && !isInputViewShown && raw.isNotEmpty()) {
+        if (usingOverlay && !softShown && !isInputViewShown && hasCaretContent()) {
             val cw = caretWindow ?: return
             val needAnchor = wasDirty || !caretUsedAnchor || old == null
             // 和「上次定位用的锚点」比较而不是上一帧锚点：滚动/惯性滚动时每帧只移动几像素，
@@ -1517,7 +1697,7 @@ class LiteImeService : InputMethodService() {
             Log.i(TAG, "cursor anchor timeout ${elapsed}ms received=$receivedAnchorThisInput -> stable fallback")
             if (textAnchor == null) {
                 val cw = caretWindow
-                if (cw != null && raw.isNotEmpty() && usingOverlay && !softShown && !isInputViewShown) {
+                if (cw != null && hasCaretContent() && usingOverlay && !softShown && !isInputViewShown) {
                     layoutCaretWindow(cw, force = true, allowFallback = true)
                 }
             }
@@ -1536,7 +1716,11 @@ class LiteImeService : InputMethodService() {
      *  - 只有尺寸/位置/锚点实际变化或 force=true 时才触发 WindowManager 更新。
      */
     private fun layoutCaretWindow(cw: CaretCandidateWindow, force: Boolean, allowFallback: Boolean = false) {
-        if (!usingOverlay || raw.isEmpty()) return
+        if (!usingOverlay || !hasCaretContent()) return
+        if (raw.isEmpty()) {
+            layoutNextWordWindow(cw, force)
+            return
+        }
         if (candidatesRaw != raw.toString()) return
         val anchor = textAnchor
         val fallbackImmediate = allowFallback || !hostProfile.cursorAnchor || hostAnchorAbsentThisInput
@@ -1606,6 +1790,58 @@ class LiteImeService : InputMethodService() {
         }
     }
 
+    /**
+     * 下一词联想条定位：不沿用组字期间只增不减的宽度锁，按当前建议自然宽度紧凑显示；
+     * 上屏后必须等新光标锚点到达（textAnchorDirty=false）再显示，不在旧位置闪烁。
+     */
+    private fun layoutNextWordWindow(cw: CaretCandidateWindow, force: Boolean) {
+        if (nextSuggestions.isEmpty() || textAnchorDirty) return
+        val anchor = textAnchor ?: return
+        val screen = screenMetrics()
+        val maxW = screen.first - dp(12)
+        cw.view.minActiveWidth = 0f
+        val w = cw.desiredWidth(maxW).coerceAtLeast(1)
+        val h = cw.desiredHeight()
+        if (h <= 0) return
+        val geo = computeCaretGeometry(w, h, screen.first, screen.second, anchor)
+        val x = geo[0]
+        val y = geo[1]
+        val usedAnchor = geo[2] == 1
+        val above = geo[3] == 1
+        if (caretHasPos && cw.isShown() && caretX == x && caretY == y && caretW == w && caretH == h) {
+            caretUsedAnchor = usedAnchor
+            caretAnchor = if (usedAnchor) anchor else null
+            caretAboveLocked = if (usedAnchor) above else null
+            return
+        }
+        val ok = if (cw.isShown()) {
+            cw.moveTo(x, y, w, h)
+            true
+        } else {
+            cw.show(x, y, w, h)
+        }
+        if (ok) {
+            caretHasPos = true
+            caretUsedAnchor = usedAnchor
+            caretAnchor = if (usedAnchor) anchor else null
+            caretAboveLocked = if (usedAnchor) above else null
+            caretX = x
+            caretY = y
+            caretW = w
+            caretH = h
+            startAnchorPoll()
+            Log.d(TAG, "next word layout x=$x y=$y w=$w h=$h anchor=$usedAnchor above=$above force=$force")
+        } else {
+            stopAnchorPoll()
+            overlayFailed = true
+            caretHasPos = false
+            caretAnchor = null
+            uiHandler.post {
+                if (inputActive) updateBarVisibility()
+            }
+        }
+    }
+
     // ---------------- 扩展面板 ----------------
 
     private class PanelAnchor(
@@ -1616,6 +1852,7 @@ class LiteImeService : InputMethodService() {
         if (!panelExpanded) return
         panelExpanded = false
         panelPage = ExpandedPanelView.Page.MAIN
+        panelCandPage = 0
         panelWindow?.hide()
     }
 
@@ -1624,7 +1861,13 @@ class LiteImeService : InputMethodService() {
         if (expand) {
             if (!Settings.canDrawOverlays(this) || overlayFailed) return
             panelExpanded = true
-            panelPage = ExpandedPanelView.Page.MAIN
+            panelCandPage = 0
+            // 组字中（或刚打字、候选即将返回）展开时默认进入「候选」网格；空闲时默认「常用」页。
+            panelPage = if (composing || raw.isNotEmpty()) {
+                ExpandedPanelView.Page.CANDIDATE
+            } else {
+                ExpandedPanelView.Page.MAIN
+            }
             panelClipItems = if (isClipboardEnabled()) (clipStore?.all() ?: emptyList()) else emptyList()
             panelPhrases = phraseStore?.load() ?: emptyList()
             renderBar()
@@ -1641,6 +1884,7 @@ class LiteImeService : InputMethodService() {
         } else {
             panelExpanded = false
             panelPage = ExpandedPanelView.Page.MAIN
+            panelCandPage = 0
             panelWindow?.hide()
             renderBar()
         }
@@ -1650,6 +1894,15 @@ class LiteImeService : InputMethodService() {
         val soft = softShown || isInputViewShown
         val dark = LiteTheme.isDark(this)
         val accent = LiteTheme.current(this).themed(dark)
+        val showCandidates = panelPage == ExpandedPanelView.Page.CANDIDATE
+        val gridCandidates = if (showCandidates) {
+            val list = ArrayList<String>(candidates.size)
+            for (c in candidates) list.add(c.text)
+            list
+        } else {
+            emptyList()
+        }
+        if (showCandidates) panelCandPage = CandidateGridPolicy.clampPage(panelCandPage, gridCandidates.size)
         panelWindow?.setState(
             ExpandedPanelView.State(
                 chineseMode = chineseMode,
@@ -1659,6 +1912,8 @@ class LiteImeService : InputMethodService() {
                 phrases = panelPhrases,
                 clipboard = panelClipItems,
                 clipboardEnabled = isClipboardEnabled(),
+                candidates = gridCandidates,
+                candidatePage = panelCandPage,
                 accent = accent.primary,
                 dark = dark
             )
@@ -1680,7 +1935,7 @@ class LiteImeService : InputMethodService() {
             )
         }
         if (usingOverlay) {
-            val activeNow = raw.isNotEmpty() || candidates.isNotEmpty()
+            val activeNow = raw.isNotEmpty() || candidates.isNotEmpty() || nextSuggestions.isNotEmpty()
             if (activeNow) {
                 val a = caretWindow?.anchor() ?: return null
                 return PanelAnchor(a.centerX, a.top, a.bottom, a.width, a.preferAbove)
@@ -1703,10 +1958,121 @@ class LiteImeService : InputMethodService() {
         }
     }
 
+    // ---------------- 候选管理（长按 / 鼠标右键：置顶、删除、复制） ----------------
+
+    private fun openCandidateManage(indexInPage: Int) {
+        if (!composing || candidates.isEmpty()) return
+        val idx = page * PAGE_SIZE + indexInPage
+        if (indexInPage !in 0 until PAGE_SIZE || idx !in candidates.indices) return
+        if (manageCandidate == indexInPage) return
+        manageCandidate = indexInPage
+        renderBar()
+    }
+
+    private fun managedCandidate(local: Int): PinyinEngine.Candidate? {
+        if (local !in 0 until PAGE_SIZE) return null
+        return candidates.getOrNull(page * PAGE_SIZE + local)
+    }
+
+    private fun cancelCandidateManage() {
+        if (manageCandidate < 0) return
+        manageCandidate = -1
+        renderBar()
+    }
+
+    /** 置顶：写为该拼音的优先候选（同时写完整拼音 key），并计一次用户词频。 */
+    private fun pinCandidateAt(local: Int) {
+        val c = managedCandidate(local)
+        if (c == null) {
+            cancelCandidateManage()
+            return
+        }
+        manageCandidate = -1
+        if (learningSuspended()) {
+            showLearningPausedToast()
+            renderBar()
+            return
+        }
+        val rawKey = raw.toString()
+        val key = c.key.ifEmpty { rawKey }
+        val ud = userDict
+        if (ud != null && rawKey.isNotEmpty() && key.isNotEmpty()) {
+            ud.setPreferred(rawKey, c.text)
+            if (key != rawKey) ud.setPreferred(key, c.text)
+            ud.addOrIncrement(c.text, key)
+            ud.removeBlocked(c.text, key)
+            if (rawKey != key) ud.removeBlocked(c.text, rawKey)
+        }
+        try {
+            Toast.makeText(this, "已置顶：${c.text}", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+        }
+        Log.i(TAG, "pin candidate '${c.text}' raw='$rawKey' key='$key'")
+        recompute(resetPage = true)
+    }
+
+    /**
+     * 删除（屏蔽）候选：记录到用户词库的 B 行，候选引擎最终出口过滤；
+     * 同时清掉指向它的首选记忆与用户词频，之后不再主动冒出来，可在设置页恢复。
+     */
+    private fun deleteCandidateAt(local: Int) {
+        val c = managedCandidate(local)
+        if (c == null) {
+            cancelCandidateManage()
+            return
+        }
+        val rawKey = raw.toString()
+        val key = c.key.ifEmpty { rawKey }
+        manageCandidate = -1
+        val ud = userDict
+        if (ud != null && key.isNotEmpty()) {
+            ud.addBlocked(c.text, key)
+            if (ud.preferred(rawKey) == c.text) ud.removePreferred(rawKey)
+            if (key != rawKey && ud.preferred(key) == c.text) ud.removePreferred(key)
+            ud.removeWord(c.text, key)
+        }
+        try {
+            Toast.makeText(this, "已删除候选：${c.text}", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+        }
+        Log.i(TAG, "delete candidate '${c.text}' raw='$rawKey' key='$key'")
+        recompute(resetPage = true)
+    }
+
+    /** 复制候选文字到系统剪贴板。 */
+    private fun copyCandidateAt(local: Int) {
+        val c = managedCandidate(local)
+        if (c == null) {
+            cancelCandidateManage()
+            return
+        }
+        manageCandidate = -1
+        var ok = false
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("候选词", c.text))
+                ok = true
+            }
+        } catch (_: Throwable) {
+        }
+        // 复制不改变组字/候选，只恢复正常候选条
+        renderBar()
+        try {
+            Toast.makeText(this, if (ok) "已复制：${c.text}" else "复制失败", Toast.LENGTH_SHORT).show()
+        } catch (_: Throwable) {
+        }
+        Log.i(TAG, "copy candidate '${c.text}' ok=$ok")
+    }
+
     /** 收藏当前首选词：写入本地用户词库并设为该拼音的优先候选。 */
     private fun favoriteFirstCandidate() {
         ensureFreshSync()
         if (!composing || candidates.isEmpty()) return
+        if (learningSuspended()) {
+            showLearningPausedToast()
+            return
+        }
         // 收藏「当前页」的第一个候选（翻到第 2 页时收藏的就是第 2 页的首选词）
         val idx = page * PAGE_SIZE
         val c = candidates.getOrNull(idx) ?: return
@@ -1728,6 +2094,7 @@ class LiteImeService : InputMethodService() {
         val info = attribute ?: currentInputEditorInfo
         val pkg = info?.packageName
         val itype = info?.inputType ?: 0
+        hostImeOptions = info?.imeOptions ?: 0
         val newKey = hostCompat?.keyOf(pkg, itype) ?: "$pkg|$itype"
         val sameHost = inputActive && newKey == hostKey
         // 宿主变化时才查一次包名（读缓存快照，不查 PackageManager），之后按键/候选路径只读布尔。
@@ -1747,6 +2114,7 @@ class LiteImeService : InputMethodService() {
             }
             // 同一输入框 restart（部分宿主每次提交/重绘都会触发）：保留候选窗、锚点与宿主兼容档案，
             // 只清掉已经失效的组字草稿；绝不在这里 hide/remove/re-add 悬浮窗，避免输入时反复闪烁。
+            if (learningSuspended() && clearNextWords()) renderBar()
             collapsePanel()
             val hadComposition = raw.isNotEmpty() || candidates.isNotEmpty()
             if (hadComposition) {
@@ -1819,6 +2187,7 @@ class LiteImeService : InputMethodService() {
         whitelistHost = false
         whitelistRawKeyboard = false
         hostPkg = ""
+        hostImeOptions = 0
         inputActive = false
         pendingSoftShow = false
         forceShowSoft = false
@@ -1855,6 +2224,8 @@ class LiteImeService : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        if (info != null) hostImeOptions = info.imeOptions
+        clearNextWords()
         softShown = true
         keyboardLayer = LAYER_LETTERS
         shiftOn = false
@@ -1878,6 +2249,7 @@ class LiteImeService : InputMethodService() {
         super.onFinishInputView(finishingInput)
         collapsePanel()
         stopAnchorPoll()
+        clearNextWords()
         softShown = false
         if (!pendingSoftShow) forceShowSoft = false
         keyboardLayer = LAYER_LETTERS
@@ -1899,6 +2271,7 @@ class LiteImeService : InputMethodService() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         collapsePanel()
+        clearNextWords()
         floatingBar?.resetPosition()
         cancelScheduledCaretLayout()
         caretWindow?.release()
@@ -1972,12 +2345,14 @@ class LiteImeService : InputMethodService() {
         raw.setLength(0)
         rawCursor = 0
         focusIndex = 0
+        manageCandidate = -1
         composing = false
         candidates = emptyList()
         candidatesRaw = ""
         page = 0
         candidateGen++
         lastContextKey = null
+        clearNextWords()
         resetSession()
         shiftDownAlone = false
         compositionMaxWidth = 0
@@ -2147,9 +2522,11 @@ class LiteImeService : InputMethodService() {
     private fun recompute(resetPage: Boolean = true) {
         val eng = engine
         val r = raw.toString()
+        manageCandidate = -1
         if (resetPage) {
             page = 0
             focusIndex = 0
+            panelCandPage = 0
         }
         candidateGen++
         val gen = candidateGen
@@ -2198,7 +2575,9 @@ class LiteImeService : InputMethodService() {
     // ---------------- 组字流程 ----------------
 
     private fun startComposition(letter: Char) {
+        clearNextWords()
         resetHostSelection()
+        manageCandidate = -1
         raw.setLength(0)
         raw.append(letter)
         rawCursor = raw.length
@@ -2216,6 +2595,7 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun appendLetter(letter: Char) {
+        manageCandidate = -1
         if (raw.length >= MAX_RAW) return
         rawCursor = InteractionPolicy.insertAt(raw, rawCursor, letter)
         if (sessionSteps == 0) sessionInput = raw.toString()
@@ -2225,6 +2605,7 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun backspaceInComposition() {
+        manageCandidate = -1
         if (raw.isEmpty()) return
         val before = rawCursor.coerceIn(0, raw.length)
         if (before <= 0) {
@@ -2264,15 +2645,20 @@ class LiteImeService : InputMethodService() {
     /** 组字中 ←/→：只在未上屏拼音内移动宿主光标，不重算候选、不刷新候选条。 */
     private fun moveCompositionCursor(delta: Int) {
         if (!composing || raw.isEmpty()) return
+        val hadMenu = manageCandidate >= 0
+        manageCandidate = -1
         val target = (rawCursor + delta).coerceIn(0, raw.length)
-        if (target == rawCursor) return
+        if (target == rawCursor) {
+            if (hadMenu) renderBar()
+            return
+        }
         if (setComposingText(raw.toString(), target, probe = false)) {
             rawCursor = target
         } else {
             // 宿主不接受把光标放进组合区内部：保持内部光标与宿主末尾一致，绝不破坏组合文本。
             rawCursor = raw.length
         }
-        refreshPreeditCursorOnly()
+        if (hadMenu) renderBar() else refreshPreeditCursorOnly()
     }
 
     private fun cancelComposition() {
@@ -2303,6 +2689,7 @@ class LiteImeService : InputMethodService() {
 
     private fun selectCandidate(index: Int) {
         val t0 = SystemClock.uptimeMillis()
+        manageCandidate = -1
         ensureFreshSync()
         val list = candidates
         if (index !in list.indices) return
@@ -2346,6 +2733,8 @@ class LiteImeService : InputMethodService() {
             learnCommit(c, index, priorRaw)
             finishSession()
             Log.d(TAG, "commit '${c.text}' hide=${hideMs}ms raw=0 batch=1")
+            // 0.9.17：完整中文选词上屏后才尝试下一词联想（由开关、密码/无痕策略和数据决定是否真有建议）
+            showNextWordsAfterCommit(c.text)
         } else {
             // 部分消耗（例如长句先选短前缀）：提交已选文字 + 设置剩余拼音在同一个宿主事务里完成；
             // 旧候选条保持可见，后台算出剩余 raw 的新候选后一次性替换，无中间空帧/闪烁。
@@ -2372,6 +2761,11 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun learnCommit(c: PinyinEngine.Candidate, indexInList: Int, priorRaw: String) {
+        // 密码 / 无痕输入：不写用户词、不记首选、不学上下文，也不残留上下文状态。
+        if (learningSuspended()) {
+            lastContextKey = null
+            return
+        }
         val ud = userDict ?: return
         if (sessionInput == null) sessionInput = priorRaw
         sessionParts.append(c.text)
@@ -2407,6 +2801,10 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun finishSession() {
+        if (learningSuspended()) {
+            resetSession()
+            return
+        }
         val ud = userDict ?: return
         val input = sessionInput
         val combined = sessionParts.toString()
@@ -2422,11 +2820,18 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun changePage(delta: Int) {
+        manageCandidate = -1
         ensureFreshSync()
-        if ((!composing && raw.isEmpty()) || candidates.isEmpty()) return
+        if ((!composing && raw.isEmpty()) || candidates.isEmpty()) {
+            if (candidatesRaw == raw.toString()) renderBar()
+            return
+        }
         val pageCount = (candidates.size + PAGE_SIZE - 1) / PAGE_SIZE
         val p = page + delta
-        if (p < 0 || p >= pageCount) return
+        if (p < 0 || p >= pageCount) {
+            renderBar()
+            return
+        }
         page = p
         focusIndex = 0
         renderBar()
@@ -2438,14 +2843,19 @@ class LiteImeService : InputMethodService() {
      */
     private fun moveFocus(delta: Int) {
         if (!composing || candidates.isEmpty() || candidatesRaw != raw.toString()) return
+        val hadMenu = manageCandidate >= 0
+        manageCandidate = -1
         val packed = InteractionPolicy.moveFocus(page, focusIndex, PAGE_SIZE, candidates.size, delta)
         val newPage = InteractionPolicy.pageOf(packed)
         val newFocus = InteractionPolicy.focusOf(packed)
-        if (newPage == page && newFocus == focusIndex) return
+        if (newPage == page && newFocus == focusIndex) {
+            if (hadMenu) renderBar()
+            return
+        }
         val pageChanged = newPage != page
         page = newPage
         focusIndex = newFocus
-        if (pageChanged) renderBar() else refreshFocusOnly()
+        if (pageChanged || hadMenu) renderBar() else refreshFocusOnly()
     }
 
     /** 焦点移动的轻量刷新路径：只更新可见候选条的焦点并重绘，不触碰窗口布局与候选引擎。 */
@@ -2477,6 +2887,8 @@ class LiteImeService : InputMethodService() {
      * 再切换模式。先切模式再提交，让 clearState 的一次 renderBar 直接画出新模式的空闲标签。
      */
     private fun toggleMode() {
+        manageCandidate = -1
+        clearNextWords()
         chineseMode = !chineseMode
         prefs?.edit()?.putBoolean(KEY_CHINESE, chineseMode)?.apply()
         if (composing) commitRawText() else renderBar()
@@ -2563,6 +2975,7 @@ class LiteImeService : InputMethodService() {
 
     private fun hideSoftKeyboard() {
         collapsePanel()
+        clearNextWords()
         pendingSoftShow = false
         forceShowSoft = false
         keyboardLayer = LAYER_LETTERS
@@ -2578,6 +2991,7 @@ class LiteImeService : InputMethodService() {
     // ---------------- 软键盘输入 ----------------
 
     private fun commitPlain(text: String) {
+        clearNextWords()
         if (text.isNotEmpty()) {
             commitTextToHost(text)
             lastContextKey = null
@@ -2597,6 +3011,8 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softLetter(c: Char) {
+        manageCandidate = -1
+        if (nextSuggestions.isNotEmpty()) dismissNextWords()
         if (rawKeyboardActive()) {
             sendRawLetter(c)
             return
@@ -2628,6 +3044,8 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softShiftTap() {
+        manageCandidate = -1
+        if (nextSuggestions.isNotEmpty()) clearNextWords()
         val now = SystemClock.uptimeMillis()
         if (capsLock) {
             capsLock = false
@@ -2643,6 +3061,8 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softShiftLong() {
+        manageCandidate = -1
+        if (nextSuggestions.isNotEmpty()) clearNextWords()
         capsLock = !capsLock
         shiftOn = false
         lastShiftTapAt = 0L
@@ -2650,11 +3070,14 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun syncCapsUi() {
+        manageCandidate = -1
         refreshSoftKeyboard()
         renderBar()
     }
 
     private fun softBackspace() {
+        manageCandidate = -1
+        if (nextSuggestions.isNotEmpty()) dismissNextWords()
         if (rawKeyboardActive()) {
             sendRawKey(KeyEvent.KEYCODE_DEL)
             return
@@ -2667,6 +3090,8 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softSpace() {
+        manageCandidate = -1
+        if (nextSuggestions.isNotEmpty()) dismissNextWords()
         if (rawKeyboardActive()) {
             sendRawKey(KeyEvent.KEYCODE_SPACE)
             return
@@ -2679,6 +3104,8 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softEnter() {
+        manageCandidate = -1
+        if (nextSuggestions.isNotEmpty()) dismissNextWords()
         if (rawKeyboardActive()) {
             sendRawKey(KeyEvent.KEYCODE_ENTER)
             return
@@ -2697,6 +3124,8 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softPunct(kind: Int) {
+        manageCandidate = -1
+        if (nextSuggestions.isNotEmpty()) dismissNextWords()
         if (rawKeyboardActive()) {
             sendRawSymbol(
                 when (kind) {
@@ -2718,6 +3147,8 @@ class LiteImeService : InputMethodService() {
     }
 
     private fun softSymbol(text: String) {
+        manageCandidate = -1
+        if (nextSuggestions.isNotEmpty()) dismissNextWords()
         if (rawKeyboardActive()) {
             sendRawSymbol(text)
             return
@@ -2731,7 +3162,9 @@ class LiteImeService : InputMethodService() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         // 白名单应用：外接键盘全部放行，不组字、不弹候选、不消费按键（含 Shift/Caps/Ctrl 组合键）。
         if (whitelistHost) {
-            if (inputActive && (barWindowShown || raw.isNotEmpty() || candidates.isNotEmpty() || panelExpanded || composing)) {
+            if (inputActive && (barWindowShown || raw.isNotEmpty() || candidates.isNotEmpty() ||
+                    nextSuggestions.isNotEmpty() || panelExpanded || composing)
+            ) {
                 releaseWhitelistState()
             }
             return false
@@ -2743,10 +3176,40 @@ class LiteImeService : InputMethodService() {
             } catch (_: Throwable) {
             }
         }
+        // 下一词联想条：任意非修饰键都视为用户继续操作，先收起临时建议（Esc 只收起建议并消费）。
+        // 若是中文小写字母开始新组字，不先画空闲态，直接交给 startComposition 一次画出组字候选，避免闪一下小标签。
+        if (nextSuggestions.isNotEmpty() && keyCode !in MODIFIER_KEYCODES) {
+            val idleEsc = keyCode == KeyEvent.KEYCODE_ESCAPE && !composing
+            val startsPinyin = !composing && chineseMode && !capsLock && !event.isShiftPressed &&
+                !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed &&
+                engine != null && keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z
+            clearNextWords()
+            if (idleEsc) {
+                renderBar()
+                return true
+            }
+            if (!startsPinyin) {
+                renderBar()
+            } else if (usingOverlay && !softShown && !isInputViewShown) {
+                stopAnchorPoll()
+                caretWindow?.hide()
+                caretHasPos = false
+                caretUsedAnchor = false
+                caretAnchor = null
+                caretAboveLocked = null
+            }
+        }
         // 扩展面板打开时，敲任何非修饰键先收起面板（Esc 只关面板，不取消组字）
         if (panelExpanded && keyCode !in MODIFIER_KEYCODES) {
             val wasEsc = keyCode == KeyEvent.KEYCODE_ESCAPE
             collapsePanel()
+            renderBar()
+            if (wasEsc) return true
+        }
+        // 候选管理条打开时，敲任何非修饰键先收起管理条（Esc 只关管理条，不取消组字、不改输入）
+        if (manageCandidate >= 0 && keyCode !in MODIFIER_KEYCODES) {
+            val wasEsc = keyCode == KeyEvent.KEYCODE_ESCAPE
+            manageCandidate = -1
             renderBar()
             if (wasEsc) return true
         }
@@ -2795,6 +3258,7 @@ class LiteImeService : InputMethodService() {
         // Caps Lock：切换大写锁定（锁定时字母直接输出大写，不再进入拼音组字）
         if (keyCode == KeyEvent.KEYCODE_CAPS_LOCK) {
             if (event.repeatCount == 0) {
+                if (nextSuggestions.isNotEmpty()) clearNextWords()
                 capsLock = !capsLock
                 shiftDownAlone = false
                 if (!capsLock) shiftOn = false

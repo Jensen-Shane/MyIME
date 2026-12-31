@@ -186,8 +186,24 @@ class PinyinEngine(
         ) {
             return hit.list
         }
-        // 最终出口统一按输入字数收口：上下文加权、首选记忆、模糊合并都不能把超长候选重新抬回首屏。
-        val res = enforceTypedLength(raw, compute(raw, limit, cfg, ctx))
+        // 最终出口统一按输入字数收口：上下文加权、首选记忆、模糊合并、屏蔽候选都不能把超长候选重新抬回首屏。
+        var computed = compute(raw, limit, cfg, ctx)
+        if (computed.isNotEmpty() && user.hasBlocked()) {
+            var filtered: ArrayList<Candidate>? = null
+            for (i in computed.indices) {
+                val c = computed[i]
+                if (user.isBlocked(c.text, c.key)) {
+                    if (filtered == null) {
+                        filtered = ArrayList(computed.size)
+                        for (j in 0 until i) filtered.add(computed[j])
+                    }
+                } else if (filtered != null) {
+                    filtered.add(c)
+                }
+            }
+            if (filtered != null) computed = filtered
+        }
+        val res = enforceTypedLength(raw, computed)
         if (limit == CANDIDATE_LIMIT) cache[cacheKey] = CacheEntry(v, ev, sig, cv, ctx, res)
         return res
     }
